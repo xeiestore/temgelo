@@ -56,5 +56,8 @@ Cloudflare Pages + Worker + **D1** (sellers, sessions, catalog_cache, reports, s
 
 ## PWA install
 
-- **Android / desktop Chromium:** native “Install” when the browser fires `beforeinstallprompt`.
-- **iPhone / iPad:** Apple does not allow a one-tap web install. **Instalar app** opens a guided sheet: Safari → Partilhar → Adicionar ao Ecrã Principal.
+- **Manifest:** `id: "/"`, icons (any maskable), screenshots (narrow + wide) for a fuller Android install dialog.
+- **Menu:** hamburger → **Instalar app** (unchanged) calls `temGeloInstall.promptInstall()`.
+- **Soft engagement prompt (public map only):** after ~30s on the map **or** first pan/zoom/touch, a dismissible bottom sheet offers install. **Agora não** stores a 7-day cooldown in `localStorage` (`temgelo_install_dismissed_at`). Never shown in standalone mode or on seller/admin pages.
+- **Android / desktop Chromium:** native install when `beforeinstallprompt` is available (from soft sheet or menu).
+- **iPhone / iPad:** no one-tap web install (Apple restriction). Soft sheet or menu opens a **guided 3-step sheet**: Safari → Partilhar → Adicionar ao Ecrã Principal → Adicionar.

@@ -31,8 +31,8 @@ temgelo/
 │   ├── app.js          # Public map (polls catalog every 30s)
 │   ├── admin.js        # Admin + moderation
 │   ├── seller.js       # Seller portal
-│   └── install.js      # PWA install (native prompt or iOS sheet)
-├── icons/
+│   └── install.js      # PWA install (native, soft prompt, iOS sheet)
+├── icons/              # app icons + screenshot-narrow/wide for manifest
 ├── images/
 ├── worker/
 │   ├── index.js
@@ -155,11 +155,14 @@ Never commit the real password to a public repo.
 
 ## PWA
 - `start_url`: `/index.html` (always the map with hamburger)
+- Manifest: `id: "/"`, `display: standalone`, icons (any maskable), **screenshots** (`icons/screenshot-narrow.png`, `icons/screenshot-wide.png`)
 - Logo links to `/index.html`
 - SW cache versioned; HTML network-first; catalog/API never cached
-- **Install:** `js/install.js`
-  - Chromium: native prompt via `beforeinstallprompt` when available
-  - **iOS:** no one-tap install API; **Instalar app** shows a guided sheet (Safari → Partilhar → Adicionar ao Ecrã Principal)
+- **Install:** `js/install.js` (public API: `promptInstall`, `onAvailability`, `isStandalone`, `armSoftPrompt`, `markMapInteraction`)
+  - **Soft engagement prompt** (public map only): bottom sheet after ~30s visible **or** first map interaction (pan/zoom/touch). Dismiss → `localStorage` cooldown **7 days**. Hidden in standalone and on seller/admin routes.
+  - Chromium: native prompt via `beforeinstallprompt` when available (menu or soft sheet)
+  - **iOS:** no one-tap install API; soft sheet or menu → richer guided sheet (Safari → Partilhar → Adicionar ao Ecrã Principal → Adicionar)
+  - `app.js` fires `temgelo:map-ready` and wires `moveend`/`zoomend` so engagement can detect interaction
 
 ## Safety + bottom ads
 - Red **safety banner** shows on map load, auto-hides after **10 seconds** (or on ×). Menu → Segurança shows it again temporarily.
@@ -190,5 +193,5 @@ Never commit the real password to a public repo.
 - Admin Vendedores: create/edit real accounts (live on map); Moderação: block / reactivate / delete
 - Live catalog via Worker KV (`GET /catalog`) + 30s poll
 - Cloudinary backup with CDN invalidate
-- PWA installable (native on Chromium; guided sheet on iOS)
+- PWA installable (native on Chromium; soft engagement prompt on public map; richer guided sheet on iOS; manifest screenshots)
 - In-app user reports
