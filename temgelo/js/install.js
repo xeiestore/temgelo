@@ -343,4 +343,63 @@
   } else if (!isOnSellerOrAdmin()) {
     startEngagementTracking();
   }
+
+  // --- Service worker: register on all pages + silent auto-reload on update ---
+  // New SW activates via skipWaiting; client reloads once on controllerchange.
+  // Also re-checks on return to the app (visibility / focus), throttled.
+  if ("serviceWorker" in navigator) {
+    const UPDATE_THROTTLE_MS = 60 * 1000;
+    let lastUpdateCheck = 0;
+    let refreshing = false;
+    let hadController = !!navigator.serviceWorker.controller;
+
+    function checkForUpdate(reg) {
+      const now = Date.now();
+      if (now - lastUpdateCheck < UPDATE_THROTTLE_MS) return;
+      lastUpdateCheck = now;
+      reg.update().catch(function () {});
+    }
+
+    navigator.serviceWorker.addEventListener("controllerchange", function () {
+      if (refreshing) return;
+      // First install: SW just took control — do not reload
+      if (!hadController) {
+        hadController = true;
+        return;
+      }
+      refreshing = true;
+      location.reload();
+    });
+
+    window.addEventListener("load", function () {
+      navigator.serviceWorker
+        .register("./sw.js", { updateViaCache: "none" })
+        .then(function (reg) {
+          checkForUpdate(reg);
+
+          document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "visible") checkForUpdate(reg);
+          });
+          window.addEventListener("focus", function () {
+            checkForUpdate(reg);
+          });
+
+          if (reg.waiting) {
+            reg.waiting.postMessage({ type: "SKIP_WAITING" });
+          }
+          reg.addEventListener("updatefound", function () {
+            var nw = reg.installing;
+            if (!nw) return;
+            nw.addEventListener("statechange", function () {
+              if (nw.state === "installed" && navigator.serviceWorker.controller) {
+                nw.postMessage({ type: "SKIP_WAITING" });
+              }
+            });
+          });
+        })
+        .catch(function (err) {
+          console.warn("SW registration failed:", err);
+        });
+    });
+  }
 })();

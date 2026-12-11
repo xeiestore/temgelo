@@ -1,6 +1,6 @@
 // Tem Gelo? – Service Worker (basic offline shell)
 // Bump CACHE_NAME on every important static change so clients drop stale JS/CSS.
-const CACHE_NAME = "temgelo-v25";
+const CACHE_NAME = "temgelo-v26";
 const ASSETS = [
   "./",
   "./index.html",
@@ -38,6 +38,13 @@ self.addEventListener("activate", (event) => {
       )
       .then(() => self.clients.claim())
   );
+});
+
+// Allow clients to force activation of a waiting worker (belt-and-suspenders with skipWaiting)
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 function networkFirst(request, cacheKey) {

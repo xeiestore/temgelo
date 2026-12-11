@@ -31,7 +31,7 @@ temgelo/
 │   ├── app.js          # Public map (polls catalog every 30s)
 │   ├── admin.js        # Admin + moderation
 │   ├── seller.js       # Seller portal
-│   └── install.js      # PWA install (native, soft prompt, iOS sheet)
+│   └── install.js      # PWA install (native, soft prompt, iOS sheet) + SW register / silent update reload
 ├── icons/              # app icons + screenshot-narrow/wide for manifest
 ├── images/
 ├── worker/
@@ -194,4 +194,5 @@ Never commit the real password to a public repo.
 - Live catalog via Worker KV (`GET /catalog`) + 30s poll
 - Cloudinary backup with CDN invalidate
 - PWA installable (native on Chromium; soft engagement prompt on public map; richer guided sheet on iOS; manifest screenshots)
+- PWA updates: `js/install.js` registers SW on all main pages; silent auto-reload on `controllerchange`; re-check on return to app (visibility/focus, 60s throttle); bump `CACHE_NAME` in `sw.js` on shell changes
 - In-app user reports
