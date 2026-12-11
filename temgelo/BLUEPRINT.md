@@ -13,7 +13,8 @@ Keep this file and `README.md` in sync with behaviour. **After every important c
 - Leaflet + OpenStreetMap
 - Cloudflare Pages (public site)
 - Cloudflare Worker (API + live catalog)
-- Cloudflare KV (seller accounts, sessions, public catalog)
+- **Cloudflare D1** (sellers, sessions, reports, site_meta, catalog_cache) — pure source of truth
+- Cloudflare KV (temporary, only for one-time migration from legacy data)
 - Cloudinary (catalog backup + invalidate on publish)
 - Progressive Web App (installable)
 
@@ -36,25 +37,27 @@ temgelo/
 ├── images/
 ├── worker/
 │   ├── index.js
-│   └── wrangler.toml
+│   ├── wrangler.toml
+│   └── migrations/
+│       └── 0001_init.sql
 ├── README.md
 └── BLUEPRINT.md
 ```
 
-## Public catalog (fast updates)
+## Public catalog (fast updates) — D1 strategy A
 
 After **Publicar** / **Guardar textos** / **Republicar**, or after **register** / seller stock-profile update / moderate:
 
-1. Site texts (and images) are stored in **KV** `meta:texts` / `meta:images` (durable across Worker and Pages redeploys).
-2. Worker rebuilds catalog from **non-banned accounts** + those metas → **KV** `meta:public_catalog`.
+1. Site texts (and images) are stored in **D1** `site_meta` (`key = 'texts' | 'images'`).
+2. Worker rebuilds catalog from **non-banned sellers** + those metas → writes a **single row** into D1 `catalog_cache` (`id = 1`).
 3. Worker also uploads to Cloudinary with **`invalidate=true`** (backup).
-4. Map loads **`GET /catalog`** from the Worker (`Cache-Control: no-store`). On read, empty catalog texts are healed from `meta:texts`.
+4. Map loads **`GET /catalog`** → **1 row read** from `catalog_cache` (`Cache-Control: no-store`). Texts/images are healed from `site_meta` if needed.
 5. Fallback: Cloudinary URL if Worker fails.
 6. Map **polls every 30s** and refreshes when the tab becomes visible.
 
-Changes should appear within about 0–30 seconds (or immediately on refresh).
+This keeps free-tier row-reads extremely low even with many concurrent map viewers.
 
-**Important:** Do not rely on hardcoded `DEFAULT_TEXTS` in `js/sellers.js` or the HTML for production copy — always **Guardar textos** / **Publicar** so KV is the source of truth. Redeploying static files alone does not wipe KV texts.
+**Important:** Do not rely on hardcoded `DEFAULT_TEXTS` in `js/sellers.js` or the HTML for production copy — always **Guardar textos** / **Publicar** so D1 is the source of truth.
 
 ## Seller accounts
 
@@ -112,23 +115,22 @@ Base: `https://tem-gelo-publish.xeieloja.workers.dev`
 | POST | `/report` | public (in-app report, not WhatsApp) |
 | GET | `/admin/reports?password=` | admin |
 
-### KV binding `SELLERS`
-- `seller:{id}` — account
-- `user:{username}` / `email:{email}` — login indexes
-- `session:{token}` — sessions
-- `meta:index` — list of seller ids
-- `meta:texts` — site texts
-- `meta:images` — site image URLs
-- `meta:public_catalog` — JSON served by `GET /catalog`
-- `report:{id}` / `meta:report_index` — user reports
+### D1 binding `DB` (database name: `temgelo`)
+Tables: `sellers`, `sessions`, `reports`, `ad_requests`, `site_meta`, `catalog_cache`.
+See `worker/migrations/0001_init.sql`.
 
-### Deploy Worker + KV
+### KV binding `SELLERS` (temporary)
+Kept only so `POST /admin/migrate-from-kv` can import existing data. Remove after successful cut-over.
+
+### Deploy Worker + D1
 ```bash
 cd worker
 
-# Once: create KV (or list existing)
-npx wrangler kv namespace list
-# Put production id into wrangler.toml binding SELLERS
+# Once: create D1 and paste database_id into wrangler.toml
+npx wrangler d1 create temgelo
+
+# Apply schema
+npx wrangler d1 migrations apply temgelo --remote
 
 npx wrangler secret put ADMIN_PASSWORD
 npx wrangler secret put CLOUDINARY_CLOUD_NAME
@@ -136,9 +138,14 @@ npx wrangler secret put CLOUDINARY_API_KEY
 npx wrangler secret put CLOUDINARY_API_SECRET
 
 npx wrangler deploy
+
+# One-time migration from legacy KV
+curl -X POST https://tem-gelo-publish.xeieloja.workers.dev/admin/migrate-from-kv \
+  -H "Content-Type: application/json" \
+  -d '{"password":"YOUR_ADMIN_PASSWORD"}'
 ```
 
-If deploy fails with invalid namespace id, run `npx wrangler kv namespace list` and fix `id` / `preview_id` in `wrangler.toml`.
+Verify counts in the migration response, then test `/catalog`, login, register, admin list, ban/reactivate.
 
 ## Admin password
 Must match in:

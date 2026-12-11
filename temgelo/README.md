@@ -25,8 +25,8 @@ Full architecture, API, auth, and deploy steps: **[BLUEPRINT.md](./BLUEPRINT.md)
 1. **Anyone** can open the public map and see sellers with stock (green = available + qty > 0 in baldes or kg; no 24h auto-expiry). Map opens on **full Angola** (does not auto-zoom to sellers).
 2. **Sellers** register or log in on `seller.html`. New accounts are **active immediately** (`status: approved`) and can appear on the map as soon as stock is set — **no admin approval step**.
 3. **After login or register** the seller goes to the **public map**. Hamburger → Meu stock / Perfil.
-4. **Admin** manages texts, images, catalog republish, reports, and can **create / edit / block / delete** real accounts (Vendedores → Guardar writes to KV and rebuilds the map immediately).
-5. Catalog is rebuilt on register, admin create/update, stock/profile update, moderate, self-delete, and admin publish → KV + Cloudinary; map polls every 30s.
+4. **Admin** manages texts, images, catalog republish, reports, and can **create / edit / block / delete** real accounts (Vendedores → Guardar writes to D1 and rebuilds the map immediately).
+5. Catalog is rebuilt on register, admin create/update, stock/profile update, moderate, self-delete, and admin publish → **D1 `catalog_cache`** (single row) + Cloudinary; map polls every 30s.
 6. **Logged-in menu:** Meu stock and Perfil are exclusive views (hamburger also on desktop). Profile fields are always prefilled. Stock has «Marcar esgotado» and a live map-visibility hint.
 7. **Map chrome:** safety auto-hides after 10s → partner ad strip (CTA always visible); map starts empty until live catalog loads (no demo pins flash).
 
@@ -35,18 +35,30 @@ Full architecture, API, auth, and deploy steps: **[BLUEPRINT.md](./BLUEPRINT.md)
 **Worker** (from `worker/`):
 
 ```bash
-npx wrangler kv namespace list   # set id in wrangler.toml if needed
+# 1. Create D1 (once)
+npx wrangler d1 create temgelo
+# Paste the database_id into wrangler.toml → [[d1_databases]] database_id
+
+# 2. Apply schema
+npx wrangler d1 migrations apply temgelo --remote
+
+# 3. Deploy
 npx wrangler deploy
+
+# 4. One-time migrate existing KV data (admin password required)
+curl -X POST https://tem-gelo-publish.xeieloja.workers.dev/admin/migrate-from-kv \
+  -H "Content-Type: application/json" \
+  -d '{"password":"YOUR_ADMIN_PASSWORD"}'
 ```
 
 **Site:** deploy the `temgelo/` static files to Cloudflare Pages.
 
-After deploy, open Admin → **Publicar** / **Republicar** once if the public catalog is empty.
-Site texts: Admin → **Textos** → **Guardar textos** (or **Publicar**) — stored in KV `meta:texts` and survive redeploys.
+After migration, Admin → **Republicar** once if needed.
+Site texts live in D1 `site_meta` and survive redeploys.
 
 ## Stack
 
-Cloudflare Pages + Worker + KV · Cloudinary (backup) · Leaflet · PWA
+Cloudflare Pages + Worker + **D1** (sellers, sessions, catalog_cache, reports) · KV (temporary, for migration only) · Cloudinary (backup) · Leaflet · PWA
 
 ## PWA install
 

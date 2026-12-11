@@ -1,31 +1,24 @@
 /**
  * Cloudflare Worker – Tem Gelo?
  *
- * Routes:
- *   POST /publish          – admin: publish full catalog (legacy + after approve)
- *   POST /auth/register    – seller self-register (status: approved, live immediately)
- *   POST /auth/login       – seller login → session token
- *   POST /auth/logout      – invalidate session
- *   GET  /seller/me        – current seller profile (Bearer token)
- *   PATCH /seller/me       – update own profile / stock
- *   DELETE /seller/me      – seller deletes own account (removes from map)
- *   GET  /admin/sellers    – list all accounts (admin password)
- *   POST /admin/sellers    – admin create account (live on map)
- *   PATCH /admin/sellers   – admin update account + stock
- *   POST /admin/moderate   – approve | ban | delete seller
- *   POST /admin/republish  – rebuild public catalog from approved sellers
- *   GET  /catalog         – public catalog (KV, no CDN cache)
+ * Pure D1 storage (sellers, sessions, reports, site_meta, catalog_cache).
+ * KV binding kept only for one-time migration endpoint.
  *
- * Secrets:
- *   ADMIN_PASSWORD, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET
+ * Routes (unchanged contract):
+ *   POST /publish
+ *   POST /auth/register | /auth/login | /auth/logout
+ *   GET|PATCH|DELETE /seller/me   (+ POST /seller/delete)
+ *   GET|POST|PATCH /admin/sellers
+ *   POST /admin/moderate | /admin/republish
+ *   POST /admin/upload-image
+ *   POST /admin/texts  (legacy publish texts)
+ *   POST /report | GET /admin/reports | POST /admin/reports/resolve
+ *   POST /ad-request | GET /admin/ad-requests | …
+ *   GET  /catalog          ← single-row D1 catalog_cache (strategy A)
+ *   POST /admin/migrate-from-kv  ← one-time import from KV
  *
- * KV binding: SELLERS
- *   seller:{id}           → full account JSON
- *   user:{username}       → seller id
- *   email:{email}         → seller id (if set)
- *   session:{token}       → { sellerId, exp }
- *   meta:texts            → site texts JSON (optional)
- *   meta:index            → JSON array of seller ids
+ * Bindings: DB (D1), SELLERS (KV, temporary)
+ * Secrets: ADMIN_PASSWORD, CLOUDINARY_*
  */
 
 const CORS = {
@@ -62,15 +55,13 @@ function normalizeWhatsApp(raw) {
   return normalizePhone(raw);
 }
 
-/** WhatsApp: empty OK, or mobile 2449xxxxxxxx */
 function isValidWhatsApp(d) {
-  if (!d) return true; // optional – seller may hide contact
+  if (!d) return true;
   return /^2449\d{8}$/.test(d);
 }
 
-/** Phone (call): empty OK, or any 244 + 9 digits (mobile or landline) */
 function isValidPhone(d) {
-  if (!d) return true; // optional
+  if (!d) return true;
   return /^244\d{9}$/.test(d);
 }
 
@@ -90,7 +81,7 @@ function normalizeEmail(raw) {
 }
 
 function isValidEmail(e) {
-  if (!e) return true; // optional
+  if (!e) return true;
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 }
 
@@ -122,7 +113,7 @@ async function hashPassword(password, saltB64) {
     salt = new Uint8Array(16);
     crypto.getRandomValues(salt);
   }
-  const keyMaterial = await crypto.subtle.importKey(
+  const key = await crypto.subtle.importKey(
     "raw",
     enc.encode(password),
     "PBKDF2",
@@ -131,7 +122,7 @@ async function hashPassword(password, saltB64) {
   );
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
-    keyMaterial,
+    key,
     256
   );
   const hash = btoa(String.fromCharCode(...new Uint8Array(bits)));
@@ -145,50 +136,356 @@ async function verifyPassword(password, storedHash, saltB64) {
 }
 
 async function signCloudinary(paramsToSign, apiSecret) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(paramsToSign + apiSecret);
+  const data = new TextEncoder().encode(paramsToSign + apiSecret);
   const digest = await crypto.subtle.digest("SHA-1", data);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-async function uploadCatalog(env, catalog) {
-  // 1) Instant source of truth for the public map (no CDN delay)
-  await env.SELLERS.put("meta:public_catalog", JSON.stringify(catalog));
+/* ------------------------------------------------------------------ */
+/*  D1 helpers – seller object stays camelCase in JS                   */
+/* ------------------------------------------------------------------ */
 
-  // 2) Cloudinary backup + invalidate CDN cache so old URL also updates faster
-  const timestamp = Math.floor(Date.now() / 1000);
-  const publicId = "gelo/catalog";
-  // sign must include every param we send except file, api_key, resource_type
-  const paramsToSign = `invalidate=true&overwrite=true&public_id=${publicId}&timestamp=${timestamp}`;
-  const signature = await signCloudinary(paramsToSign, env.CLOUDINARY_API_SECRET);
-
-  const form = new FormData();
-  form.append(
-    "file",
-    new Blob([JSON.stringify(catalog)], { type: "application/json" }),
-    "catalog.json"
-  );
-  form.append("api_key", env.CLOUDINARY_API_KEY);
-  form.append("timestamp", String(timestamp));
-  form.append("signature", signature);
-  form.append("public_id", publicId);
-  form.append("overwrite", "true");
-  form.append("invalidate", "true");
-  form.append("resource_type", "raw");
-
-  const cloudRes = await fetch(
-    `https://api.cloudinary.com/v1_1/${env.CLOUDINARY_CLOUD_NAME}/raw/upload`,
-    { method: "POST", body: form }
-  );
-  if (!cloudRes.ok) {
-    const errText = await cloudRes.text();
-    // KV already updated – map can still read /catalog; log Cloudinary issue
-    console.error("Cloudinary: " + errText.slice(0, 300));
-  }
-  return true;
+function rowToSeller(row) {
+  if (!row) return null;
+  let payments = {};
+  let packages = [];
+  try {
+    payments = row.payments ? JSON.parse(row.payments) : {};
+  } catch (_) {}
+  try {
+    packages = row.packages ? JSON.parse(row.packages) : [];
+  } catch (_) {}
+  return {
+    id: row.id,
+    username: row.username,
+    email: row.email || "",
+    passwordHash: row.password_hash,
+    passwordSalt: row.password_salt,
+    name: row.name,
+    lat: row.lat,
+    lng: row.lng,
+    neighborhood: row.neighborhood || "",
+    notes: row.notes || "",
+    whatsapp: row.whatsapp || "",
+    phone: row.phone || "",
+    payments,
+    price: row.price != null ? String(row.price) : "",
+    packages,
+    freeze: row.freeze || "muito_congelado",
+    buckets: Number(row.buckets) || 0,
+    unit: row.unit === "kg" ? "kg" : "baldes",
+    available: !!row.available,
+    status: row.status || "approved",
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    managedByAdmin: !!row.managed_by_admin
+  };
 }
+
+function sellerToBind(s) {
+  return [
+    s.id,
+    s.username,
+    s.email || null,
+    s.passwordHash,
+    s.passwordSalt,
+    s.name,
+    s.lat != null ? s.lat : null,
+    s.lng != null ? s.lng : null,
+    s.neighborhood || null,
+    s.notes || null,
+    s.whatsapp || null,
+    s.phone || null,
+    JSON.stringify(s.payments || {}),
+    s.price !== "" && s.price != null ? Number(s.price) || null : null,
+    JSON.stringify(s.packages || []),
+    s.freeze || "muito_congelado",
+    Number(s.buckets) || 0,
+    s.unit === "kg" ? "kg" : "baldes",
+    s.available ? 1 : 0,
+    s.status || "approved",
+    s.createdAt,
+    s.updatedAt
+  ];
+}
+
+async function loadSeller(env, id) {
+  const row = await env.DB.prepare("SELECT * FROM sellers WHERE id = ?")
+    .bind(id)
+    .first();
+  return rowToSeller(row);
+}
+
+async function saveSeller(env, seller) {
+  const b = sellerToBind(seller);
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO sellers (
+      id, username, email, password_hash, password_salt, name,
+      lat, lng, neighborhood, notes, whatsapp, phone,
+      payments, price, packages, freeze, buckets, unit, available,
+      status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(...b)
+    .run();
+}
+
+async function deleteSeller(env, id) {
+  // sessions cascade via FK; username/email uniqueness free automatically
+  await env.DB.prepare("DELETE FROM sellers WHERE id = ?").bind(id).run();
+}
+
+async function findSellerIdByLogin(env, identifier) {
+  const row = await env.DB.prepare(
+    `SELECT id FROM sellers
+     WHERE username = ? OR (email IS NOT NULL AND email = ?)`
+  )
+    .bind(identifier, identifier)
+    .first();
+  return row ? row.id : null;
+}
+
+async function usernameTaken(env, username, exceptId) {
+  const row = await env.DB.prepare(
+    "SELECT id FROM sellers WHERE username = ?"
+  )
+    .bind(username)
+    .first();
+  if (!row) return false;
+  return exceptId ? row.id !== exceptId : true;
+}
+
+async function emailTaken(env, email, exceptId) {
+  if (!email) return false;
+  const row = await env.DB.prepare(
+    "SELECT id FROM sellers WHERE email = ?"
+  )
+    .bind(email)
+    .first();
+  if (!row) return false;
+  return exceptId ? row.id !== exceptId : true;
+}
+
+async function listAllSellers(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM sellers ORDER BY created_at DESC"
+  ).all();
+  return (results || []).map(rowToSeller);
+}
+
+async function listVisibleSellers(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM sellers WHERE status != 'banned' ORDER BY updated_at DESC"
+  ).all();
+  return (results || []).map(rowToSeller);
+}
+
+/* sessions */
+
+async function createSession(env, token, sellerId, expMs) {
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO sessions (token, seller_id, exp) VALUES (?, ?, ?)"
+  )
+    .bind(token, sellerId, expMs)
+    .run();
+}
+
+async function deleteSession(env, token) {
+  await env.DB.prepare("DELETE FROM sessions WHERE token = ?")
+    .bind(token)
+    .run();
+}
+
+async function getSession(env, request) {
+  const auth = request.headers.get("Authorization") || "";
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const token = m[1].trim();
+  const row = await env.DB.prepare(
+    "SELECT token, seller_id, exp FROM sessions WHERE token = ?"
+  )
+    .bind(token)
+    .first();
+  if (!row) return null;
+  if (!row.exp || row.exp < Date.now()) {
+    await deleteSession(env, token);
+    return null;
+  }
+  const seller = await loadSeller(env, row.seller_id);
+  if (!seller || seller.status === "banned") return null;
+  return { token, seller };
+}
+
+/* site meta */
+
+async function loadSiteTexts(env) {
+  const row = await env.DB.prepare(
+    "SELECT value FROM site_meta WHERE key = 'texts'"
+  ).first();
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+async function saveSiteTexts(env, texts) {
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO site_meta (key, value) VALUES ('texts', ?)"
+  )
+    .bind(JSON.stringify(texts || {}))
+    .run();
+}
+
+async function loadSiteImages(env) {
+  const row = await env.DB.prepare(
+    "SELECT value FROM site_meta WHERE key = 'images'"
+  ).first();
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+async function saveSiteImages(env, images) {
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO site_meta (key, value) VALUES ('images', ?)"
+  )
+    .bind(JSON.stringify(images || {}))
+    .run();
+}
+
+/* catalog_cache (strategy A) */
+
+async function setCatalogCache(env, catalog) {
+  const payload = JSON.stringify(catalog);
+  const updatedAt = catalog.updatedAt || new Date().toISOString();
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO catalog_cache (id, payload, updated_at) VALUES (1, ?, ?)"
+  )
+    .bind(payload, updatedAt)
+    .run();
+}
+
+async function getCatalogCache(env) {
+  const row = await env.DB.prepare(
+    "SELECT payload FROM catalog_cache WHERE id = 1"
+  ).first();
+  if (!row) return null;
+  try {
+    return JSON.parse(row.payload);
+  } catch (_) {
+    return null;
+  }
+}
+
+/* reports & ad_requests */
+
+async function saveReport(env, report) {
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO reports (id, message, seller_id, status, created_at, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      report.id,
+      report.message || null,
+      report.sellerId || null,
+      report.status || "open",
+      report.createdAt,
+      report.resolvedAt || null
+    )
+    .run();
+}
+
+async function listReports(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM reports ORDER BY created_at DESC"
+  ).all();
+  return (results || []).map((r) => ({
+    id: r.id,
+    message: r.message,
+    sellerId: r.seller_id,
+    status: r.status,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at
+  }));
+}
+
+async function loadReport(env, id) {
+  const r = await env.DB.prepare("SELECT * FROM reports WHERE id = ?")
+    .bind(id)
+    .first();
+  if (!r) return null;
+  return {
+    id: r.id,
+    message: r.message,
+    sellerId: r.seller_id,
+    status: r.status,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at
+  };
+}
+
+async function deleteReport(env, id) {
+  await env.DB.prepare("DELETE FROM reports WHERE id = ?").bind(id).run();
+}
+
+async function saveAdRequest(env, req) {
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO ad_requests (id, payload, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)`
+  )
+    .bind(
+      req.id,
+      JSON.stringify(req),
+      req.status || "open",
+      req.createdAt,
+      req.updatedAt || null
+    )
+    .run();
+}
+
+async function listAdRequests(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM ad_requests ORDER BY created_at DESC LIMIT 500"
+  ).all();
+  return (results || []).map((r) => {
+    try {
+      return JSON.parse(r.payload);
+    } catch (_) {
+      return { id: r.id, status: r.status, createdAt: r.created_at };
+    }
+  });
+}
+
+async function loadAdRequest(env, id) {
+  const r = await env.DB.prepare("SELECT * FROM ad_requests WHERE id = ?")
+    .bind(id)
+    .first();
+  if (!r) return null;
+  try {
+    return JSON.parse(r.payload);
+  } catch (_) {
+    return { id: r.id, status: r.status, createdAt: r.created_at };
+  }
+}
+
+async function deleteAdRequest(env, id) {
+  await env.DB.prepare("DELETE FROM ad_requests WHERE id = ?")
+    .bind(id)
+    .run();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Catalog rebuild + Cloudinary                                       */
+/* ------------------------------------------------------------------ */
 
 function normalizePayments(raw) {
   const p = raw && typeof raw === "object" ? raw : {};
@@ -239,89 +536,50 @@ function publicSeller(s) {
   };
 }
 
-async function getIndex(env) {
-  const raw = await env.SELLERS.get("meta:index");
-  if (!raw) return [];
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return [];
+async function uploadCatalog(env, catalog) {
+  // Primary: D1 catalog_cache (strategy A)
+  await setCatalogCache(env, catalog);
+
+  // Cloudinary backup (unchanged behaviour)
+  if (
+    !env.CLOUDINARY_CLOUD_NAME ||
+    !env.CLOUDINARY_API_KEY ||
+    !env.CLOUDINARY_API_SECRET
+  ) {
+    return;
   }
-}
+  const timestamp = Math.floor(Date.now() / 1000);
+  const publicId = "gelo/catalog";
+  const paramsToSign = `invalidate=true&overwrite=true&public_id=${publicId}&timestamp=${timestamp}`;
+  const signature = await signCloudinary(paramsToSign, env.CLOUDINARY_API_SECRET);
 
-async function setIndex(env, ids) {
-  await env.SELLERS.put("meta:index", JSON.stringify(ids));
-}
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([JSON.stringify(catalog)], { type: "application/json" }),
+    "catalog.json"
+  );
+  form.append("api_key", env.CLOUDINARY_API_KEY);
+  form.append("timestamp", String(timestamp));
+  form.append("signature", signature);
+  form.append("public_id", publicId);
+  form.append("overwrite", "true");
+  form.append("invalidate", "true");
+  form.append("resource_type", "raw");
 
-async function loadSeller(env, id) {
-  const raw = await env.SELLERS.get("seller:" + id);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-async function saveSeller(env, seller) {
-  await env.SELLERS.put("seller:" + seller.id, JSON.stringify(seller));
-}
-
-async function loadSiteTexts(env) {
-  const textsRaw = await env.SELLERS.get("meta:texts");
-  if (!textsRaw) return {};
-  try {
-    const parsed = JSON.parse(textsRaw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch (_) {
-    return {};
-  }
-}
-
-async function loadSiteImages(env) {
-  const raw = await env.SELLERS.get("meta:images");
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch (_) {
-    return {};
-  }
-}
-
-async function loadReportIndex(env) {
-  const raw = await env.SELLERS.get("meta:report_index");
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (_) {
-    return [];
-  }
-}
-
-async function loadAdRequestIndex(env) {
-  const raw = await env.SELLERS.get("meta:ad_request_index");
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (_) {
-    return [];
+  const cloudRes = await fetch(
+    `https://api.cloudinary.com/v1_1/${env.CLOUDINARY_CLOUD_NAME}/raw/upload`,
+    { method: "POST", body: form }
+  );
+  if (!cloudRes.ok) {
+    const errText = await cloudRes.text();
+    console.error("Cloudinary: " + errText.slice(0, 300));
   }
 }
 
 async function rebuildPublicCatalog(env) {
-  const ids = await getIndex(env);
-  const sellers = [];
-  for (const id of ids) {
-    const s = await loadSeller(env, id);
-    // Anyone not banned can appear on the map (no pending gate)
-    if (s && s.status !== "banned") {
-      sellers.push(publicSeller(s));
-    }
-  }
-  // Always re-attach durable site texts + images from KV
+  const sellersRaw = await listVisibleSellers(env);
+  const sellers = sellersRaw.map(publicSeller);
   const texts = await loadSiteTexts(env);
   const images = await loadSiteImages(env);
   const catalog = {
@@ -334,27 +592,164 @@ async function rebuildPublicCatalog(env) {
   return catalog;
 }
 
-async function getSession(env, request) {
-  const auth = request.headers.get("Authorization") || "";
-  const m = auth.match(/^Bearer\s+(.+)$/i);
-  if (!m) return null;
-  const token = m[1].trim();
-  const raw = await env.SELLERS.get("session:" + token);
-  if (!raw) return null;
-  let data;
+/* ------------------------------------------------------------------ */
+/*  One-time KV → D1 migration                                         */
+/* ------------------------------------------------------------------ */
+
+async function migrateFromKv(env) {
+  if (!env.SELLERS) {
+    return { error: "KV binding SELLERS missing" };
+  }
+
+  const counts = {
+    sellers: 0,
+    reports: 0,
+    ad_requests: 0,
+    texts: false,
+    images: false,
+    skipped: 0,
+    errors: []
+  };
+
+  // 1) sellers via meta:index (preferred) or list
+  let ids = [];
+  const indexRaw = await env.SELLERS.get("meta:index");
+  if (indexRaw) {
+    try {
+      ids = JSON.parse(indexRaw);
+      if (!Array.isArray(ids)) ids = [];
+    } catch (_) {
+      ids = [];
+    }
+  }
+
+  // Fallback: list keys if index empty
+  if (ids.length === 0) {
+    let cursor;
+    do {
+      const page = await env.SELLERS.list({
+        prefix: "seller:",
+        cursor,
+        limit: 1000
+      });
+      for (const k of page.keys || []) {
+        const id = k.name.replace(/^seller:/, "");
+        if (id) ids.push(id);
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  }
+
+  for (const id of ids) {
+    try {
+      const raw = await env.SELLERS.get("seller:" + id);
+      if (!raw) {
+        counts.skipped++;
+        continue;
+      }
+      const s = JSON.parse(raw);
+      if (!s.id || !s.username || !s.passwordHash || !s.passwordSalt) {
+        counts.skipped++;
+        continue;
+      }
+      // Ensure required shape
+      s.email = s.email || "";
+      s.payments = s.payments || {};
+      s.packages = Array.isArray(s.packages) ? s.packages : [];
+      s.status = s.status === "banned" ? "banned" : "approved";
+      s.createdAt = s.createdAt || new Date().toISOString();
+      s.updatedAt = s.updatedAt || s.createdAt;
+      await saveSeller(env, s);
+      counts.sellers++;
+    } catch (e) {
+      counts.errors.push("seller " + id + ": " + (e.message || String(e)));
+    }
+  }
+
+  // 2) site texts / images
   try {
-    data = JSON.parse(raw);
-  } catch {
-    return null;
+    const t = await env.SELLERS.get("meta:texts");
+    if (t) {
+      await saveSiteTexts(env, JSON.parse(t));
+      counts.texts = true;
+    }
+  } catch (e) {
+    counts.errors.push("texts: " + (e.message || String(e)));
   }
-  if (!data.exp || data.exp < Date.now()) {
-    await env.SELLERS.delete("session:" + token);
-    return null;
+  try {
+    const i = await env.SELLERS.get("meta:images");
+    if (i) {
+      await saveSiteImages(env, JSON.parse(i));
+      counts.images = true;
+    }
+  } catch (e) {
+    counts.errors.push("images: " + (e.message || String(e)));
   }
-  const seller = await loadSeller(env, data.sellerId);
-  if (!seller || seller.status === "banned") return null;
-  return { token, seller };
+
+  // 3) reports
+  let reportIds = [];
+  try {
+    const ri = await env.SELLERS.get("meta:report_index");
+    if (ri) reportIds = JSON.parse(ri) || [];
+  } catch (_) {}
+  for (const rid of reportIds) {
+    try {
+      const raw = await env.SELLERS.get("report:" + rid);
+      if (!raw) continue;
+      const r = JSON.parse(raw);
+      await saveReport(env, {
+        id: r.id || rid,
+        message: r.message || "",
+        sellerId: r.sellerId || null,
+        status: r.status || "open",
+        createdAt: r.createdAt || new Date().toISOString(),
+        resolvedAt: r.resolvedAt || null
+      });
+      counts.reports++;
+    } catch (e) {
+      counts.errors.push("report " + rid + ": " + (e.message || String(e)));
+    }
+  }
+
+  // 4) ad requests
+  let adIds = [];
+  try {
+    const ai = await env.SELLERS.get("meta:ad_request_index");
+    if (ai) adIds = JSON.parse(ai) || [];
+  } catch (_) {}
+  for (const aid of adIds) {
+    try {
+      const raw = await env.SELLERS.get("ad_request:" + aid);
+      if (!raw) continue;
+      const a = JSON.parse(raw);
+      a.id = a.id || aid;
+      a.createdAt = a.createdAt || new Date().toISOString();
+      await saveAdRequest(env, a);
+      counts.ad_requests++;
+    } catch (e) {
+      counts.errors.push("ad " + aid + ": " + (e.message || String(e)));
+    }
+  }
+
+  // 5) rebuild catalog cache
+  let catalog;
+  try {
+    catalog = await rebuildPublicCatalog(env);
+  } catch (e) {
+    counts.errors.push("catalog rebuild: " + (e.message || String(e)));
+  }
+
+  return {
+    ok: true,
+    ...counts,
+    catalogSellers: catalog ? catalog.sellers.length : 0,
+    catalogUpdatedAt: catalog ? catalog.updatedAt : null
+  };
 }
+
+/* ------------------------------------------------------------------ */
+/*  Main fetch                                                         */
+/* ------------------------------------------------------------------ */
 
 export default {
   async fetch(request, env) {
@@ -366,6 +761,17 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     try {
+      // ---- One-time migration ----
+      if (request.method === "POST" && path.endsWith("/admin/migrate-from-kv")) {
+        const body = await request.json().catch(() => ({}));
+        const pw =
+          (body && body.password) || url.searchParams.get("password") || "";
+        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        const result = await migrateFromKv(env);
+        return respond(result);
+      }
+
+      // ---- Publish (admin) ----
       if (request.method === "POST" && path.endsWith("/publish")) {
         const body = await request.json();
         if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
@@ -374,22 +780,21 @@ export default {
           return respond("Invalid catalog", 400);
         }
 
-        // Persist site texts + images in KV (survives Worker / Pages redeploys)
         if (catalog.texts && typeof catalog.texts === "object") {
-          await env.SELLERS.put("meta:texts", JSON.stringify(catalog.texts));
+          await saveSiteTexts(env, catalog.texts);
         }
         if (catalog.images && typeof catalog.images === "object") {
-          await env.SELLERS.put("meta:images", JSON.stringify(catalog.images));
+          await saveSiteImages(env, catalog.images);
         }
 
-        const ids = await getIndex(env);
-        // Prefer live approved accounts as source of truth for sellers.
-        // Only accept the payload sellers list when no accounts exist yet
-        // (legacy / first seed). This stops Admin "Publicar" from wiping
-        // real accounts with DEFAULT_SELLERS after a redeploy.
-        if (ids.length > 0) {
+        const existing = await listAllSellers(env);
+        if (existing.length > 0) {
           const rebuilt = await rebuildPublicCatalog(env);
-          return respond({ ok: true, count: rebuilt.sellers.length, source: "accounts" });
+          return respond({
+            ok: true,
+            count: rebuilt.sellers.length,
+            source: "accounts"
+          });
         }
 
         if (!Array.isArray(catalog.sellers)) {
@@ -399,12 +804,18 @@ export default {
         const finalCatalog = {
           updatedAt: catalog.updatedAt || new Date().toISOString(),
           sellers: catalog.sellers,
-          texts: Object.keys(texts).length ? texts : catalog.texts || {}
+          texts: Object.keys(texts).length ? texts : catalog.texts || {},
+          images: (await loadSiteImages(env)) || catalog.images || {}
         };
         await uploadCatalog(env, finalCatalog);
-        return respond({ ok: true, count: finalCatalog.sellers.length, source: "payload" });
+        return respond({
+          ok: true,
+          count: finalCatalog.sellers.length,
+          source: "payload"
+        });
       }
 
+      // ---- Register ----
       if (request.method === "POST" && path.endsWith("/auth/register")) {
         const body = await request.json();
         const username = normalizeUsername(body.username);
@@ -438,10 +849,10 @@ export default {
           return jsonError("Telefone inválido. Use 244… ou deixe vazio.", 400);
         }
 
-        if (await env.SELLERS.get("user:" + username)) {
+        if (await usernameTaken(env, username)) {
           return jsonError("Este nome de utilizador já está em uso.", 409);
         }
-        if (email && (await env.SELLERS.get("email:" + email))) {
+        if (await emailTaken(env, email)) {
           return jsonError("Este email já está em uso.", 409);
         }
 
@@ -474,14 +885,6 @@ export default {
         };
 
         await saveSeller(env, seller);
-        await env.SELLERS.put("user:" + username, id);
-        if (email) await env.SELLERS.put("email:" + email, id);
-        const ids = await getIndex(env);
-        if (!ids.includes(id)) {
-          ids.push(id);
-          await setIndex(env, ids);
-        }
-        // Publish immediately so the seller can show on the map
         try {
           await rebuildPublicCatalog(env);
         } catch (e) {
@@ -492,25 +895,28 @@ export default {
           ok: true,
           id,
           status: "approved",
-          message:
-            "Conta criada. Dados de perfil e stock já guardados."
+          message: "Conta criada. Dados de perfil e stock já guardados."
         });
       }
 
+      // ---- Login ----
       if (request.method === "POST" && path.endsWith("/auth/login")) {
         const body = await request.json();
-        const identifier = String(body.username || body.email || body.login || "")
+        const identifier = String(
+          body.username || body.email || body.login || ""
+        )
           .trim()
           .toLowerCase();
         const password = String(body.password || "");
 
         if (!identifier || !password) {
-          return jsonError("Utilizador/email e palavra-passe são obrigatórios.", 400);
+          return jsonError(
+            "Utilizador/email e palavra-passe são obrigatórios.",
+            400
+          );
         }
 
-        let sellerId =
-          (await env.SELLERS.get("user:" + identifier)) ||
-          (await env.SELLERS.get("email:" + identifier));
+        const sellerId = await findSellerIdByLogin(env, identifier);
         if (!sellerId) return jsonError("Conta não encontrada.", 401);
         const seller = await loadSeller(env, sellerId);
         if (!seller) return jsonError("Conta não encontrada.", 401);
@@ -527,22 +933,20 @@ export default {
 
         const token = randomToken();
         const exp = Date.now() + 30 * 24 * 60 * 60 * 1000;
-        await env.SELLERS.put(
-          "session:" + token,
-          JSON.stringify({ sellerId: seller.id, exp }),
-          { expirationTtl: 30 * 24 * 60 * 60 }
-        );
+        await createSession(env, token, seller.id, exp);
 
         const { passwordHash, passwordSalt, ...safe } = seller;
         return respond({ ok: true, token, seller: safe });
       }
 
+      // ---- Logout ----
       if (request.method === "POST" && path.endsWith("/auth/logout")) {
         const session = await getSession(env, request);
-        if (session) await env.SELLERS.delete("session:" + session.token);
+        if (session) await deleteSession(env, session.token);
         return respond({ ok: true });
       }
 
+      // ---- Seller me ----
       if (request.method === "GET" && path.endsWith("/seller/me")) {
         const session = await getSession(env, request);
         if (!session) return jsonError("Não autenticado.", 401);
@@ -561,12 +965,16 @@ export default {
         const s = session.seller;
 
         if (body.name != null) s.name = String(body.name).trim() || s.name;
-        if (body.lat != null && !isNaN(parseFloat(body.lat))) s.lat = parseFloat(body.lat);
-        if (body.lng != null && !isNaN(parseFloat(body.lng))) s.lng = parseFloat(body.lng);
-        if (body.neighborhood != null) s.neighborhood = String(body.neighborhood).trim();
+        if (body.lat != null && !isNaN(parseFloat(body.lat)))
+          s.lat = parseFloat(body.lat);
+        if (body.lng != null && !isNaN(parseFloat(body.lng)))
+          s.lng = parseFloat(body.lng);
+        if (body.neighborhood != null)
+          s.neighborhood = String(body.neighborhood).trim();
         if (body.price != null) s.price = String(body.price).trim();
         if (body.freeze != null) s.freeze = body.freeze;
-        if (body.buckets != null) s.buckets = Math.max(0, parseFloat(body.buckets) || 0);
+        if (body.buckets != null)
+          s.buckets = Math.max(0, parseFloat(body.buckets) || 0);
         if (body.unit != null) s.unit = body.unit === "kg" ? "kg" : "baldes";
         if (body.packages != null) s.packages = normalizePackages(body.packages);
         if (body.available != null) s.available = !!body.available;
@@ -574,14 +982,20 @@ export default {
         if (body.whatsapp != null) {
           const wa = normalizeWhatsApp(body.whatsapp);
           if (!isValidWhatsApp(wa)) {
-            return jsonError("WhatsApp inválido. Use 2449… ou deixe vazio.", 400);
+            return jsonError(
+              "WhatsApp inválido. Use 2449… ou deixe vazio.",
+              400
+            );
           }
           s.whatsapp = wa;
         }
         if (body.phone != null) {
           const ph = normalizePhone(body.phone);
           if (!isValidPhone(ph)) {
-            return jsonError("Telefone inválido. Use 244… ou deixe vazio.", 400);
+            return jsonError(
+              "Telefone inválido. Use 244… ou deixe vazio.",
+              400
+            );
           }
           s.phone = ph;
         }
@@ -592,16 +1006,14 @@ export default {
           const em = normalizeEmail(body.email);
           if (!isValidEmail(em)) return jsonError("Email inválido.", 400);
           if (em && em !== s.email) {
-            const taken = await env.SELLERS.get("email:" + em);
-            if (taken && taken !== s.id) {
+            if (await emailTaken(env, em, s.id)) {
               return jsonError("Este email já está em uso.", 409);
             }
-            if (s.email) await env.SELLERS.delete("email:" + s.email);
-            if (em) await env.SELLERS.put("email:" + em, s.id);
             s.email = em;
+          } else if (!em) {
+            s.email = "";
           }
         }
-
         if (body.newPassword && String(body.newPassword).length >= 6) {
           const { hash, salt } = await hashPassword(String(body.newPassword));
           s.passwordHash = hash;
@@ -623,7 +1035,7 @@ export default {
         return respond({ ok: true, seller: safe });
       }
 
-      // Seller deletes own account (DELETE or POST — POST works better with some proxies)
+      // Seller self-delete
       if (
         (request.method === "DELETE" && path.endsWith("/seller/me")) ||
         (request.method === "POST" && path.endsWith("/seller/delete"))
@@ -631,15 +1043,12 @@ export default {
         const session = await getSession(env, request);
         if (!session) return respond("Unauthorized", 401);
         const seller = session.seller;
-        if (!seller || !seller.id) return jsonError("Conta não encontrada.", 404);
+        if (!seller || !seller.id)
+          return jsonError("Conta não encontrada.", 404);
         const sellerId = seller.id;
         try {
-          if (seller.username) await env.SELLERS.delete("user:" + seller.username);
-          if (seller.email) await env.SELLERS.delete("email:" + seller.email);
-          await env.SELLERS.delete("seller:" + sellerId);
-          const ids = (await getIndex(env)).filter((x) => x !== sellerId);
-          await setIndex(env, ids);
-          if (session.token) await env.SELLERS.delete("session:" + session.token);
+          await deleteSeller(env, sellerId);
+          if (session.token) await deleteSession(env, session.token);
           try {
             await rebuildPublicCatalog(env);
           } catch (e) {
@@ -648,35 +1057,39 @@ export default {
           return respond({ ok: true, status: "deleted" });
         } catch (e) {
           console.error("self-delete failed", e);
-          return jsonError("Não foi possível eliminar a conta. Tente de novo.", 500);
+          return jsonError(
+            "Não foi possível eliminar a conta. Tente de novo.",
+            500
+          );
         }
       }
 
+      // ---- Admin sellers list ----
       if (request.method === "GET" && path.endsWith("/admin/sellers")) {
         const pw = url.searchParams.get("password") || "";
         if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const ids = await getIndex(env);
-        const list = [];
-        for (const id of ids) {
-          const s = await loadSeller(env, id);
-          if (s) {
-            const { passwordHash, passwordSalt, ...safe } = s;
-            list.push(safe);
-          }
-        }
-        return respond({ sellers: list });
+        const list = await listAllSellers(env);
+        const safeList = list.map((s) => {
+          const { passwordHash, passwordSalt, ...safe } = s;
+          return safe;
+        });
+        return respond({ sellers: safeList });
       }
 
-      // Admin create real seller account (appears on map after rebuild)
+      // ---- Admin create ----
       if (request.method === "POST" && path.endsWith("/admin/sellers")) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
 
         const name = String(body.name || "").trim();
         const lat = parseFloat(body.lat);
         const lng = parseFloat(body.lng);
         if (!name || isNaN(lat) || isNaN(lng)) {
-          return jsonError("Nome, latitude e longitude são obrigatórios.", 400);
+          return jsonError(
+            "Nome, latitude e longitude são obrigatórios.",
+            400
+          );
         }
 
         let username = normalizeUsername(body.username);
@@ -688,7 +1101,10 @@ export default {
             .replace(/[^a-z0-9]+/g, "_")
             .replace(/^_+|_+$/g, "")
             .slice(0, 16);
-          username = (base.length >= 3 ? base : "vendedor") + "_" + randomId("").slice(0, 4);
+          username =
+            (base.length >= 3 ? base : "vendedor") +
+            "_" +
+            randomId("").slice(0, 4);
         }
         if (!isValidUsername(username)) {
           return jsonError(
@@ -696,26 +1112,34 @@ export default {
             400
           );
         }
-        if (await env.SELLERS.get("user:" + username)) {
+        if (await usernameTaken(env, username)) {
           return jsonError("Este nome de utilizador já está em uso.", 409);
         }
 
         const email = normalizeEmail(body.email);
         if (!isValidEmail(email)) return jsonError("Email inválido.", 400);
-        if (email && (await env.SELLERS.get("email:" + email))) {
+        if (await emailTaken(env, email)) {
           return jsonError("Este email já está em uso.", 409);
         }
 
         const whatsapp = normalizeWhatsApp(body.whatsapp);
         const phone = normalizePhone(body.phone);
         if (!isValidWhatsApp(whatsapp)) {
-          return jsonError("WhatsApp inválido. Use 2449… ou deixe vazio.", 400);
+          return jsonError(
+            "WhatsApp inválido. Use 2449… ou deixe vazio.",
+            400
+          );
         }
         if (!isValidPhone(phone)) {
-          return jsonError("Telefone inválido. Use 244… ou deixe vazio.", 400);
+          return jsonError(
+            "Telefone inválido. Use 244… ou deixe vazio.",
+            400
+          );
         }
 
-        let plainPassword = String(body.sellerPassword || body.accountPassword || "").trim();
+        let plainPassword = String(
+          body.sellerPassword || body.accountPassword || ""
+        ).trim();
         let generatedPassword = null;
         if (plainPassword.length < 6) {
           const bytes = new Uint8Array(6);
@@ -758,14 +1182,6 @@ export default {
         };
 
         await saveSeller(env, seller);
-        await env.SELLERS.put("user:" + username, id);
-        if (email) await env.SELLERS.put("email:" + email, id);
-        const ids = await getIndex(env);
-        if (!ids.includes(id)) {
-          ids.push(id);
-          await setIndex(env, ids);
-        }
-
         try {
           await rebuildPublicCatalog(env);
         } catch (e) {
@@ -783,10 +1199,11 @@ export default {
         });
       }
 
-      // Admin update real seller account / stock
+      // ---- Admin update ----
       if (request.method === "PATCH" && path.endsWith("/admin/sellers")) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
         const sellerId = String(body.sellerId || body.id || "").trim();
         if (!sellerId) return jsonError("sellerId obrigatório.", 400);
 
@@ -802,11 +1219,13 @@ export default {
           const lng = parseFloat(body.lng);
           if (!isNaN(lng)) s.lng = lng;
         }
-        if (body.neighborhood != null) s.neighborhood = String(body.neighborhood).trim();
+        if (body.neighborhood != null)
+          s.neighborhood = String(body.neighborhood).trim();
         if (body.notes != null) s.notes = String(body.notes).trim();
         if (body.price != null) s.price = String(body.price).trim();
         if (body.freeze != null) s.freeze = body.freeze || s.freeze;
-        if (body.buckets != null) s.buckets = Math.max(0, parseFloat(body.buckets) || 0);
+        if (body.buckets != null)
+          s.buckets = Math.max(0, parseFloat(body.buckets) || 0);
         if (body.unit != null) s.unit = body.unit === "kg" ? "kg" : "baldes";
         if (body.packages != null) s.packages = normalizePackages(body.packages);
         if (body.available != null) s.available = !!body.available;
@@ -815,14 +1234,20 @@ export default {
         if (body.whatsapp != null) {
           const wa = normalizeWhatsApp(body.whatsapp);
           if (!isValidWhatsApp(wa)) {
-            return jsonError("WhatsApp inválido. Use 2449… ou deixe vazio.", 400);
+            return jsonError(
+              "WhatsApp inválido. Use 2449… ou deixe vazio.",
+              400
+            );
           }
           s.whatsapp = wa;
         }
         if (body.phone != null) {
           const ph = normalizePhone(body.phone);
           if (!isValidPhone(ph)) {
-            return jsonError("Telefone inválido. Use 244… ou deixe vazio.", 400);
+            return jsonError(
+              "Telefone inválido. Use 244… ou deixe vazio.",
+              400
+            );
           }
           s.phone = ph;
         }
@@ -830,17 +1255,16 @@ export default {
           const email = normalizeEmail(body.email);
           if (!isValidEmail(email)) return jsonError("Email inválido.", 400);
           if (email && email !== s.email) {
-            const existing = await env.SELLERS.get("email:" + email);
-            if (existing && existing !== s.id) {
+            if (await emailTaken(env, email, s.id)) {
               return jsonError("Este email já está em uso.", 409);
             }
-            if (s.email) await env.SELLERS.delete("email:" + s.email);
-            if (email) await env.SELLERS.put("email:" + email, s.id);
           }
           s.email = email || "";
         }
 
-        const newPass = String(body.sellerPassword || body.accountPassword || "").trim();
+        const newPass = String(
+          body.sellerPassword || body.accountPassword || ""
+        ).trim();
         if (newPass.length >= 6) {
           const { hash, salt } = await hashPassword(newPass);
           s.passwordHash = hash;
@@ -865,15 +1289,19 @@ export default {
         return respond({ ok: true, seller: safe });
       }
 
+      // ---- Moderate ----
       if (request.method === "POST" && path.endsWith("/admin/moderate")) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
         const action = body.action;
         const sellerId = body.sellerId;
-        if (!sellerId || !action) return jsonError("sellerId e action obrigatórios.", 400);
+        if (!sellerId || !action)
+          return jsonError("sellerId e action obrigatórios.", 400);
 
         const seller = await loadSeller(env, sellerId);
-        if (!seller && action !== "delete") return jsonError("Vendedor não encontrado.", 404);
+        if (!seller && action !== "delete")
+          return jsonError("Vendedor não encontrado.", 404);
 
         if (action === "approve") {
           seller.status = "approved";
@@ -891,29 +1319,41 @@ export default {
           return respond({ ok: true, status: "banned" });
         }
         if (action === "delete") {
-          if (seller) {
-            if (seller.username) await env.SELLERS.delete("user:" + seller.username);
-            if (seller.email) await env.SELLERS.delete("email:" + seller.email);
-            await env.SELLERS.delete("seller:" + sellerId);
-          }
-          const ids = (await getIndex(env)).filter((x) => x !== sellerId);
-          await setIndex(env, ids);
+          if (seller) await deleteSeller(env, sellerId);
           await rebuildPublicCatalog(env);
           return respond({ ok: true, status: "deleted" });
         }
         return jsonError("action inválida.", 400);
       }
 
-      // ---- Admin image upload (Cloudinary) ----
+      // ---- Republish ----
+      if (request.method === "POST" && path.endsWith("/admin/republish")) {
+        const body = await request.json().catch(() => ({}));
+        const pw =
+          (body && body.password) || url.searchParams.get("password") || "";
+        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        const catalog = await rebuildPublicCatalog(env);
+        return respond({
+          ok: true,
+          count: catalog.sellers.length,
+          updatedAt: catalog.updatedAt
+        });
+      }
+
+      // ---- Admin image upload ----
       if (request.method === "POST" && path.endsWith("/admin/upload-image")) {
         const form = await request.formData();
         const password = String(form.get("password") || "");
-        if (password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
 
         const slot = String(form.get("slot") || "").trim();
         const allowed = ["logoHeader", "logoDrawer", "logoBrand"];
         if (!allowed.includes(slot)) {
-          return jsonError("slot inválido. Use logoHeader, logoDrawer ou logoBrand.", 400);
+          return jsonError(
+            "slot inválido. Use logoHeader, logoDrawer ou logoBrand.",
+            400
+          );
         }
 
         const file = form.get("file");
@@ -935,7 +1375,6 @@ export default {
         }
 
         const timestamp = Math.floor(Date.now() / 1000);
-        // public_id includes path; do not also send folder (avoids double path)
         const publicId = `gelo/site/${slot}`;
         const paramsToSign = `invalidate=true&overwrite=true&public_id=${publicId}&timestamp=${timestamp}`;
         const signature = await signCloudinary(
@@ -964,191 +1403,135 @@ export default {
           );
         }
         const cloud = await cloudRes.json();
-        const url = cloud.secure_url || cloud.url;
-        if (!url) return jsonError("Cloudinary não devolveu URL.", 502);
+        const imageUrl = cloud.secure_url || cloud.url;
+        if (!imageUrl) return jsonError("Cloudinary não devolveu URL.", 502);
 
         const images = await loadSiteImages(env);
-        images[slot] = url;
-        await env.SELLERS.put("meta:images", JSON.stringify(images));
-        await rebuildPublicCatalog(env);
-
-        return respond({ ok: true, slot, url, images });
+        images[slot] = imageUrl;
+        await saveSiteImages(env, images);
+        try {
+          await rebuildPublicCatalog(env);
+        } catch (e) {
+          console.error("catalog after image upload failed", e);
+        }
+        return respond({ ok: true, slot, url: imageUrl });
       }
 
-      if (request.method === "POST" && path.endsWith("/admin/republish")) {
+      // ---- Admin save texts (from body) ----
+      if (
+        request.method === "POST" &&
+        (path.endsWith("/admin/texts") || path.endsWith("/admin/save-texts"))
+      ) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
         if (body.texts && typeof body.texts === "object") {
-          await env.SELLERS.put("meta:texts", JSON.stringify(body.texts));
+          await saveSiteTexts(env, body.texts);
         }
         if (body.images && typeof body.images === "object") {
-          await env.SELLERS.put("meta:images", JSON.stringify(body.images));
+          await saveSiteImages(env, body.images);
         }
-        const catalog = await rebuildPublicCatalog(env);
-        return respond({ ok: true, count: catalog.sellers.length });
+        try {
+          await rebuildPublicCatalog(env);
+        } catch (e) {
+          console.error("catalog after texts failed", e);
+        }
+        return respond({ ok: true });
       }
 
-      // ---- Public ad requests (land in admin panel) ----
+      // ---- Ad requests ----
       if (request.method === "POST" && path.endsWith("/ad-request")) {
-        const body = await request.json().catch(() => ({}));
-        const company = String(body.company || "").trim().slice(0, 120);
-        const contactName = String(body.contactName || "").trim().slice(0, 80);
-        const whatsapp = String(body.whatsapp || "").replace(/\D/g, "").slice(0, 20);
-        const email = String(body.email || "").trim().toLowerCase().slice(0, 120);
-        const goal = String(body.goal || "").trim().slice(0, 800);
-        const cities = String(body.cities || "").trim().slice(0, 160);
-        const businessType = String(body.businessType || "").trim().slice(0, 40);
-        if (!company || !contactName || whatsapp.length < 9 || !email || !goal || !cities || !businessType) {
-          return jsonError("Preencha empresa, contacto, WhatsApp, email, cidades, tipo e objectivo.", 400);
-        }
-        if (!email.includes("@")) return jsonError("Email inválido.", 400);
+        const body = await request.json();
         const id = randomId("ad");
+        const now = new Date().toISOString();
         const req = {
           id,
-          company,
-          businessType,
-          businessTypeOther: String(body.businessTypeOther || "").trim().slice(0, 80),
-          cities,
-          website: String(body.website || "").trim().slice(0, 200),
-          contactName,
-          role: String(body.role || "").trim().slice(0, 80),
-          whatsapp,
-          phone: String(body.phone || "").replace(/\D/g, "").slice(0, 20),
-          email,
-          preferredContact: String(body.preferredContact || "whatsapp").slice(0, 20),
-          goal,
-          format: String(body.format || "banner").slice(0, 30),
-          duration: String(body.duration || "").slice(0, 20),
-          budget: String(body.budget || "").trim().slice(0, 40),
-          startWhen: String(body.startWhen || "").trim().slice(0, 80),
-          creative: String(body.creative || "").slice(0, 20),
-          message: String(body.message || "").trim().slice(0, 1200),
-          source: String(body.source || "").slice(0, 30),
-          createdAt: new Date().toISOString(),
-          status: "open"
+          ...body,
+          status: "open",
+          createdAt: now
         };
-        await env.SELLERS.put("ad_request:" + id, JSON.stringify(req));
-        const idx = await loadAdRequestIndex(env);
-        idx.unshift(id);
-        await env.SELLERS.put("meta:ad_request_index", JSON.stringify(idx.slice(0, 500)));
+        await saveAdRequest(env, req);
         return respond({ ok: true, id });
       }
 
       if (request.method === "GET" && path.endsWith("/admin/ad-requests")) {
-        const password = url.searchParams.get("password") || "";
-        if (password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const idx = await loadAdRequestIndex(env);
-        const list = [];
-        for (const id of idx.slice(0, 100)) {
-          const raw = await env.SELLERS.get("ad_request:" + id);
-          if (!raw) continue;
-          try {
-            list.push(JSON.parse(raw));
-          } catch (_) {}
-        }
-        return respond({ requests: list });
+        const pw = url.searchParams.get("password") || "";
+        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        const items = await listAdRequests(env);
+        return respond({ adRequests: items });
       }
 
-      if (request.method === "POST" && path.endsWith("/admin/ad-requests/resolve")) {
+      if (
+        request.method === "POST" &&
+        path.endsWith("/admin/ad-requests/resolve")
+      ) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const id = String(body.id || "");
-        const raw = await env.SELLERS.get("ad_request:" + id);
-        if (!raw) return jsonError("Pedido não encontrado.", 404);
-        let item;
-        try {
-          item = JSON.parse(raw);
-        } catch (_) {
-          return jsonError("Pedido inválido.", 400);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
+        const id = body.id;
+        if (!id) return jsonError("id obrigatório.", 400);
+        if (body.delete) {
+          await deleteAdRequest(env, id);
+          return respond({ ok: true, status: "deleted" });
         }
-        if (body.action === "delete") {
-          await env.SELLERS.delete("ad_request:" + id);
-          const idx = (await loadAdRequestIndex(env)).filter((x) => x !== id);
-          await env.SELLERS.put("meta:ad_request_index", JSON.stringify(idx));
-          return respond({ ok: true, deleted: true });
-        }
+        const item = await loadAdRequest(env, id);
+        if (!item) return jsonError("Pedido não encontrado.", 404);
         item.status = body.status === "open" ? "open" : "resolved";
-        item.resolvedAt = new Date().toISOString();
-        await env.SELLERS.put("ad_request:" + id, JSON.stringify(item));
+        item.updatedAt = new Date().toISOString();
+        await saveAdRequest(env, item);
         return respond({ ok: true, status: item.status });
       }
 
-      // ---- Public user reports (not WhatsApp) ----
+      // ---- Reports ----
       if (request.method === "POST" && path.endsWith("/report")) {
-        const body = await request.json().catch(() => ({}));
-        const message = String(body.message || "").trim();
-        if (message.length < 5) {
-          return jsonError("Escreva uma mensagem com pelo menos 5 caracteres.", 400);
-        }
-        if (message.length > 2000) {
-          return jsonError("Mensagem demasiado longa (máx. 2000).", 400);
-        }
+        const body = await request.json();
         const id = randomId("r");
         const report = {
           id,
-          sellerId: body.sellerId ? String(body.sellerId).slice(0, 40) : "",
-          sellerName: body.sellerName ? String(body.sellerName).slice(0, 80) : "",
-          message,
-          contact: body.contact ? String(body.contact).slice(0, 80) : "",
-          createdAt: new Date().toISOString(),
-          status: "open"
+          message: String(body.message || "").trim().slice(0, 2000),
+          sellerId: body.sellerId || null,
+          status: "open",
+          createdAt: new Date().toISOString()
         };
-        await env.SELLERS.put("report:" + id, JSON.stringify(report));
-        const idx = await loadReportIndex(env);
-        idx.unshift(id);
-        await env.SELLERS.put(
-          "meta:report_index",
-          JSON.stringify(idx.slice(0, 500))
-        );
+        await saveReport(env, report);
         return respond({ ok: true, id });
       }
 
       if (request.method === "GET" && path.endsWith("/admin/reports")) {
-        const password = url.searchParams.get("password") || "";
-        if (password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const idx = await loadReportIndex(env);
-        const reports = [];
-        for (const id of idx.slice(0, 100)) {
-          const raw = await env.SELLERS.get("report:" + id);
-          if (!raw) continue;
-          try {
-            reports.push(JSON.parse(raw));
-          } catch (_) {}
-        }
+        const pw = url.searchParams.get("password") || "";
+        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        const reports = await listReports(env);
         return respond({ reports });
       }
 
-      if (request.method === "POST" && path.endsWith("/admin/reports/resolve")) {
+      if (
+        request.method === "POST" &&
+        path.endsWith("/admin/reports/resolve")
+      ) {
         const body = await request.json();
-        if (body.password !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const id = String(body.id || "");
-        const raw = await env.SELLERS.get("report:" + id);
-        if (!raw) return jsonError("Relatório não encontrado.", 404);
-        let report;
-        try {
-          report = JSON.parse(raw);
-        } catch (_) {
-          return jsonError("Relatório inválido.", 400);
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
+        const id = body.id;
+        if (!id) return jsonError("id obrigatório.", 400);
+        if (body.delete) {
+          await deleteReport(env, id);
+          return respond({ ok: true, status: "deleted" });
         }
-        if (body.action === "delete") {
-          await env.SELLERS.delete("report:" + id);
-          const idx = (await loadReportIndex(env)).filter((x) => x !== id);
-          await env.SELLERS.put("meta:report_index", JSON.stringify(idx));
-          return respond({ ok: true, deleted: true });
-        }
+        const report = await loadReport(env, id);
+        if (!report) return jsonError("Relatório não encontrado.", 404);
         report.status = body.status === "open" ? "open" : "resolved";
         report.resolvedAt = new Date().toISOString();
-        await env.SELLERS.put("report:" + id, JSON.stringify(report));
+        await saveReport(env, report);
         return respond({ ok: true, status: report.status });
       }
 
-      // ---- Public catalog (instant, no Cloudinary CDN lag) ----
+      // ---- Public catalog (1-row D1 read) ----
       if (request.method === "GET" && path.endsWith("/catalog")) {
-        const raw = await env.SELLERS.get("meta:public_catalog");
+        let catalog = await getCatalogCache(env);
         const durableTexts = await loadSiteTexts(env);
         const durableImages = await loadSiteImages(env);
-        let catalog;
-        if (!raw) {
+
+        if (!catalog) {
           catalog = {
             updatedAt: null,
             sellers: [],
@@ -1156,11 +1539,6 @@ export default {
             images: durableImages
           };
         } else {
-          try {
-            catalog = JSON.parse(raw);
-          } catch (_) {
-            catalog = { updatedAt: null, sellers: [], texts: {}, images: {} };
-          }
           const hasTexts =
             catalog.texts &&
             typeof catalog.texts === "object" &&
@@ -1177,19 +1555,24 @@ export default {
             ...durableImages
           };
         }
+
         return new Response(JSON.stringify(catalog), {
           status: 200,
           headers: {
             ...CORS,
             "Content-Type": "application/json",
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
+            "Cache-Control":
+              "no-store, no-cache, must-revalidate, max-age=0"
           }
         });
       }
 
       return respond("Not found", 404);
     } catch (err) {
-      return respond("Error: " + (err && err.message ? err.message : String(err)), 500);
+      return respond(
+        "Error: " + (err && err.message ? err.message : String(err)),
+        500
+      );
     }
   }
 };
