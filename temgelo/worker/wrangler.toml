@@ -4,13 +4,7 @@ compatibility_date = "2024-09-23"
 workers_dev = true
 preview_urls = true
 
-# KV kept temporarily for one-time migration from existing data
-[[kv_namespaces]]
-binding = "SELLERS"
-id = "986f9ef7011645aa9145f268ccd6941f"
-preview_id = "d636302a77094cb7b8db1947a8f821b9"
-
-# D1 – pure source of truth after migration
+# D1 – pure source of truth
 [[d1_databases]]
 binding = "DB"
 database_name = "temgelo"

@@ -14,7 +14,6 @@ Keep this file and `README.md` in sync with behaviour. **After every important c
 - Cloudflare Pages (public site)
 - Cloudflare Worker (API + live catalog)
 - **Cloudflare D1** (sellers, sessions, reports, site_meta, catalog_cache) — pure source of truth
-- Cloudflare KV (temporary, only for one-time migration from legacy data)
 - Cloudinary (catalog backup + invalidate on publish)
 - Progressive Web App (installable)
 
@@ -118,18 +117,16 @@ Base: `https://tem-gelo-publish.xeieloja.workers.dev`
 ### D1 binding `DB` (database name: `temgelo`)
 Tables: `sellers`, `sessions`, `reports`, `ad_requests`, `site_meta`, `catalog_cache`.
 See `worker/migrations/0001_init.sql`.
-
-### KV binding `SELLERS` (temporary)
-Kept only so `POST /admin/migrate-from-kv` can import existing data. Remove after successful cut-over.
+`database_id`: `cf4a080c-5c86-45dc-babc-88e8260b496c` (WEUR).
 
 ### Deploy Worker + D1
 ```bash
 cd worker
 
 # Once: create D1 and paste database_id into wrangler.toml
-npx wrangler d1 create temgelo
+# npx wrangler d1 create temgelo
 
-# Apply schema
+# Apply schema (when new migrations exist)
 npx wrangler d1 migrations apply temgelo --remote
 
 npx wrangler secret put ADMIN_PASSWORD
@@ -138,14 +135,9 @@ npx wrangler secret put CLOUDINARY_API_KEY
 npx wrangler secret put CLOUDINARY_API_SECRET
 
 npx wrangler deploy
-
-# One-time migration from legacy KV
-curl -X POST https://tem-gelo-publish.xeieloja.workers.dev/admin/migrate-from-kv \
-  -H "Content-Type: application/json" \
-  -d '{"password":"YOUR_ADMIN_PASSWORD"}'
 ```
 
-Verify counts in the migration response, then test `/catalog`, login, register, admin list, ban/reactivate.
+After deploy, test `/catalog`, login, register, admin list, ban/reactivate.
 
 ## Admin password
 Must match in:

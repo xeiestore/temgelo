@@ -35,30 +35,24 @@ Full architecture, API, auth, and deploy steps: **[BLUEPRINT.md](./BLUEPRINT.md)
 **Worker** (from `worker/`):
 
 ```bash
-# 1. Create D1 (once)
-npx wrangler d1 create temgelo
+# 1. Create D1 (once) — already done for production
+# npx wrangler d1 create temgelo
 # Paste the database_id into wrangler.toml → [[d1_databases]] database_id
 
-# 2. Apply schema
+# 2. Apply schema (if new migration files appear)
 npx wrangler d1 migrations apply temgelo --remote
 
 # 3. Deploy
 npx wrangler deploy
-
-# 4. One-time migrate existing KV data (admin password required)
-curl -X POST https://tem-gelo-publish.xeieloja.workers.dev/admin/migrate-from-kv \
-  -H "Content-Type: application/json" \
-  -d '{"password":"YOUR_ADMIN_PASSWORD"}'
 ```
 
 **Site:** deploy the `temgelo/` static files to Cloudflare Pages.
 
-After migration, Admin → **Republicar** once if needed.
-Site texts live in D1 `site_meta` and survive redeploys.
+Site texts live in D1 `site_meta` and survive redeploys. Admin → **Republicar** if the public catalog needs a forced rebuild.
 
 ## Stack
 
-Cloudflare Pages + Worker + **D1** (sellers, sessions, catalog_cache, reports) · KV (temporary, for migration only) · Cloudinary (backup) · Leaflet · PWA
+Cloudflare Pages + Worker + **D1** (sellers, sessions, catalog_cache, reports, site_meta) · Cloudinary (backup) · Leaflet · PWA
 
 ## PWA install
 

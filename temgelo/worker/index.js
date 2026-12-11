@@ -2,7 +2,6 @@
  * Cloudflare Worker – Tem Gelo?
  *
  * Pure D1 storage (sellers, sessions, reports, site_meta, catalog_cache).
- * KV binding kept only for one-time migration endpoint.
  *
  * Routes (unchanged contract):
  *   POST /publish
@@ -15,9 +14,8 @@
  *   POST /report | GET /admin/reports | POST /admin/reports/resolve
  *   POST /ad-request | GET /admin/ad-requests | …
  *   GET  /catalog          ← single-row D1 catalog_cache (strategy A)
- *   POST /admin/migrate-from-kv  ← one-time import from KV
  *
- * Bindings: DB (D1), SELLERS (KV, temporary)
+ * Bindings: DB (D1)
  * Secrets: ADMIN_PASSWORD, CLOUDINARY_*
  */
 
@@ -593,161 +591,6 @@ async function rebuildPublicCatalog(env) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  One-time KV → D1 migration                                         */
-/* ------------------------------------------------------------------ */
-
-async function migrateFromKv(env) {
-  if (!env.SELLERS) {
-    return { error: "KV binding SELLERS missing" };
-  }
-
-  const counts = {
-    sellers: 0,
-    reports: 0,
-    ad_requests: 0,
-    texts: false,
-    images: false,
-    skipped: 0,
-    errors: []
-  };
-
-  // 1) sellers via meta:index (preferred) or list
-  let ids = [];
-  const indexRaw = await env.SELLERS.get("meta:index");
-  if (indexRaw) {
-    try {
-      ids = JSON.parse(indexRaw);
-      if (!Array.isArray(ids)) ids = [];
-    } catch (_) {
-      ids = [];
-    }
-  }
-
-  // Fallback: list keys if index empty
-  if (ids.length === 0) {
-    let cursor;
-    do {
-      const page = await env.SELLERS.list({
-        prefix: "seller:",
-        cursor,
-        limit: 1000
-      });
-      for (const k of page.keys || []) {
-        const id = k.name.replace(/^seller:/, "");
-        if (id) ids.push(id);
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-    } while (cursor);
-  }
-
-  for (const id of ids) {
-    try {
-      const raw = await env.SELLERS.get("seller:" + id);
-      if (!raw) {
-        counts.skipped++;
-        continue;
-      }
-      const s = JSON.parse(raw);
-      if (!s.id || !s.username || !s.passwordHash || !s.passwordSalt) {
-        counts.skipped++;
-        continue;
-      }
-      // Ensure required shape
-      s.email = s.email || "";
-      s.payments = s.payments || {};
-      s.packages = Array.isArray(s.packages) ? s.packages : [];
-      s.status = s.status === "banned" ? "banned" : "approved";
-      s.createdAt = s.createdAt || new Date().toISOString();
-      s.updatedAt = s.updatedAt || s.createdAt;
-      await saveSeller(env, s);
-      counts.sellers++;
-    } catch (e) {
-      counts.errors.push("seller " + id + ": " + (e.message || String(e)));
-    }
-  }
-
-  // 2) site texts / images
-  try {
-    const t = await env.SELLERS.get("meta:texts");
-    if (t) {
-      await saveSiteTexts(env, JSON.parse(t));
-      counts.texts = true;
-    }
-  } catch (e) {
-    counts.errors.push("texts: " + (e.message || String(e)));
-  }
-  try {
-    const i = await env.SELLERS.get("meta:images");
-    if (i) {
-      await saveSiteImages(env, JSON.parse(i));
-      counts.images = true;
-    }
-  } catch (e) {
-    counts.errors.push("images: " + (e.message || String(e)));
-  }
-
-  // 3) reports
-  let reportIds = [];
-  try {
-    const ri = await env.SELLERS.get("meta:report_index");
-    if (ri) reportIds = JSON.parse(ri) || [];
-  } catch (_) {}
-  for (const rid of reportIds) {
-    try {
-      const raw = await env.SELLERS.get("report:" + rid);
-      if (!raw) continue;
-      const r = JSON.parse(raw);
-      await saveReport(env, {
-        id: r.id || rid,
-        message: r.message || "",
-        sellerId: r.sellerId || null,
-        status: r.status || "open",
-        createdAt: r.createdAt || new Date().toISOString(),
-        resolvedAt: r.resolvedAt || null
-      });
-      counts.reports++;
-    } catch (e) {
-      counts.errors.push("report " + rid + ": " + (e.message || String(e)));
-    }
-  }
-
-  // 4) ad requests
-  let adIds = [];
-  try {
-    const ai = await env.SELLERS.get("meta:ad_request_index");
-    if (ai) adIds = JSON.parse(ai) || [];
-  } catch (_) {}
-  for (const aid of adIds) {
-    try {
-      const raw = await env.SELLERS.get("ad_request:" + aid);
-      if (!raw) continue;
-      const a = JSON.parse(raw);
-      a.id = a.id || aid;
-      a.createdAt = a.createdAt || new Date().toISOString();
-      await saveAdRequest(env, a);
-      counts.ad_requests++;
-    } catch (e) {
-      counts.errors.push("ad " + aid + ": " + (e.message || String(e)));
-    }
-  }
-
-  // 5) rebuild catalog cache
-  let catalog;
-  try {
-    catalog = await rebuildPublicCatalog(env);
-  } catch (e) {
-    counts.errors.push("catalog rebuild: " + (e.message || String(e)));
-  }
-
-  return {
-    ok: true,
-    ...counts,
-    catalogSellers: catalog ? catalog.sellers.length : 0,
-    catalogUpdatedAt: catalog ? catalog.updatedAt : null
-  };
-}
-
-/* ------------------------------------------------------------------ */
 /*  Main fetch                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -761,16 +604,6 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     try {
-      // ---- One-time migration ----
-      if (request.method === "POST" && path.endsWith("/admin/migrate-from-kv")) {
-        const body = await request.json().catch(() => ({}));
-        const pw =
-          (body && body.password) || url.searchParams.get("password") || "";
-        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
-        const result = await migrateFromKv(env);
-        return respond(result);
-      }
-
       // ---- Publish (admin) ----
       if (request.method === "POST" && path.endsWith("/publish")) {
         const body = await request.json();
