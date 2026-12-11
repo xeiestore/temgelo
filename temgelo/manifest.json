@@ -1,4 +1,5 @@
 {
+  "id": "/",
   "name": "Tem Gelo?",
   "short_name": "Tem Gelo?",
   "description": "Encontre baldes de gelo perto de si em Angola",
@@ -21,6 +22,22 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "icons/screenshot-narrow.png",
+      "sizes": "1080x1920",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Mapa Tem Gelo? no telemóvel"
+    },
+    {
+      "src": "icons/screenshot-wide.png",
+      "sizes": "1920x1080",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Tem Gelo? – mapa de gelo em Angola"
     }
   ]
 }

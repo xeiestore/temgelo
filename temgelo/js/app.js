@@ -114,6 +114,18 @@ function initMap() {
 
   markersLayer = L.layerGroup().addTo(map);
   // No seed markers — wait for live catalog in loadCatalog()
+
+  // Notify install helper for soft engagement prompt (move/zoom)
+  try {
+    document.dispatchEvent(
+      new CustomEvent("temgelo:map-ready", { detail: { map: map } })
+    );
+    map.on("moveend zoomend", () => {
+      if (window.temGeloInstall && typeof window.temGeloInstall.markMapInteraction === "function") {
+        window.temGeloInstall.markMapInteraction();
+      }
+    });
+  } catch (_) {}
 }
 
 // ---------- Load live catalog ----------

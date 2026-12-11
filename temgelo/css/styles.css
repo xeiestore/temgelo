@@ -1589,6 +1589,43 @@ html.seller-view-profile #section-stock {
   justify-content: flex-end;
 }
 
+/* Richer iOS steps */
+.install-steps-visual .step-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.install-steps-visual .step-title {
+  font-weight: 600;
+  color: #f1f5f9;
+}
+.install-steps-visual .step-detail {
+  font-size: 0.86rem;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+/* Soft engagement install prompt */
+.soft-install-sheet .soft-install-card {
+  padding-bottom: max(22px, env(safe-area-inset-bottom, 0px));
+}
+.soft-install-lead {
+  margin-bottom: 4px;
+}
+.soft-install-actions {
+  justify-content: space-between;
+  gap: 10px;
+}
+.soft-install-actions .btn {
+  flex: 1;
+  min-height: 44px;
+}
+.soft-install-actions .btn-primary {
+  font-weight: 600;
+}
+
 /* (seller-has-session / seller-view-* rules are defined with the ad-banner block above) */
 
 .seller-view-switch {
