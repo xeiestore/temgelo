@@ -14,7 +14,7 @@ preview_id = "d636302a77094cb7b8db1947a8f821b9"
 [[d1_databases]]
 binding = "DB"
 database_name = "temgelo"
-database_id = "REPLACE_WITH_REAL_ID_AFTER_wrangler_d1_create"
+database_id = "cf4a080c-5c86-45dc-babc-88e8260b496c"
 migrations_dir = "migrations"
 
 # Secrets (set with: wrangler secret put NAME)
