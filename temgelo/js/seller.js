@@ -590,6 +590,7 @@ async function submitForgotRequest() {
   if (!username) {
     if (status) {
       status.textContent = "Indique o nome de utilizador.";
+      status.style.color = "#f87171";
       status.classList.remove("hidden");
     }
     return;
@@ -601,6 +602,7 @@ async function submitForgotRequest() {
   if (status) {
     status.textContent = "";
     status.classList.add("hidden");
+    status.style.color = "";
   }
   try {
     const data = await api("/auth/password-reset-request", {
@@ -611,8 +613,11 @@ async function submitForgotRequest() {
       status.textContent =
         (data && data.message) ||
         "Pedido enviado. O administrador irá definir uma palavra-passe temporária. Volte a tentar entrar mais tarde.";
+      status.style.color = "#4ade80";
       status.classList.remove("hidden");
     }
+    const userEl = document.getElementById("forgot-username");
+    if (userEl) userEl.value = "";
     const contactEl = document.getElementById("forgot-contact");
     if (contactEl) contactEl.value = "";
     const msgEl = document.getElementById("forgot-message");
@@ -621,6 +626,7 @@ async function submitForgotRequest() {
     if (status) {
       status.textContent =
         "Não foi possível enviar: " + (err && err.message ? err.message : String(err));
+      status.style.color = "#f87171";
       status.classList.remove("hidden");
     }
   } finally {

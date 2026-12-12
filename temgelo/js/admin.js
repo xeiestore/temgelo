@@ -112,6 +112,67 @@ function showSection(name) {
   if (link) link.classList.add("active");
 }
 
+const SELLERS_SEEN_KEY = "temgelo_admin_sellers_seen_at";
+
+function getSellersSeenAt() {
+  const raw = localStorage.getItem(SELLERS_SEEN_KEY);
+  if (!raw) {
+    // First visit: do not treat all historical accounts as "new"
+    const now = new Date().toISOString();
+    localStorage.setItem(SELLERS_SEEN_KEY, now);
+    return Date.parse(now);
+  }
+  const n = Date.parse(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function markSellersSeen() {
+  localStorage.setItem(SELLERS_SEEN_KEY, new Date().toISOString());
+  updateNewSellerIndicators();
+  renderList();
+}
+
+function isNewSeller(s) {
+  if (!s || !s.createdAt) return false;
+  const t = Date.parse(s.createdAt);
+  if (!Number.isFinite(t)) return false;
+  return t > getSellersSeenAt();
+}
+
+function countNewSellers() {
+  return (sellers || []).filter(isNewSeller).length;
+}
+
+function updateNewSellerIndicators() {
+  const n = countNewSellers();
+  const badge = document.getElementById("badge-new-sellers");
+  if (badge) {
+    if (n > 0) {
+      badge.textContent = n > 99 ? "99+" : String(n);
+      badge.classList.remove("hidden");
+    } else {
+      badge.textContent = "";
+      badge.classList.add("hidden");
+    }
+  }
+  const banner = document.getElementById("new-sellers-banner");
+  if (banner) {
+    if (n > 0) {
+      const label =
+        n === 1
+          ? "1 novo registo desde a última vez que marcou como visto."
+          : n + " novos registos desde a última vez que marcou como visto.";
+      banner.innerHTML =
+        label +
+        ' <button type="button" class="btn btn-ghost" style="padding:2px 8px;margin-left:8px;font-size:0.8rem" onclick="markSellersSeen()">Marcar como vistos</button>';
+      banner.classList.remove("hidden");
+    } else {
+      banner.textContent = "";
+      banner.classList.add("hidden");
+    }
+  }
+}
+
 // ---------- Load ----------
 async function loadSellers() {
   texts = { ...DEFAULT_TEXTS };
@@ -182,6 +243,7 @@ async function loadSellers() {
 
   fillTextsForm();
   renderList();
+  updateNewSellerIndicators();
 }
 
 function fillTextsForm() {
@@ -238,20 +300,31 @@ function renderList() {
   const container = document.getElementById("seller-list");
   if (!sellers.length) {
     container.innerHTML = `<p class="text-muted text-sm">Nenhum vendedor ainda. Clique em + Adicionar.</p>`;
+    updateNewSellerIndicators();
     return;
   }
 
-  container.innerHTML = sellers
+  // Newest first so new signups are easy to spot
+  const ordered = [...sellers].sort((a, b) => {
+    const ta = Date.parse(a.createdAt || "") || 0;
+    const tb = Date.parse(b.createdAt || "") || 0;
+    return tb - ta;
+  });
+
+  container.innerHTML = ordered
     .map((s) => {
       const banned = s.status === "banned";
       const avail = !banned && isEffectivelyAvailable(s);
       const statusClass = banned ? "no" : avail ? "ok" : "no";
       const statusText = banned ? "Bloqueado" : avail ? "Tem gelo" : "Sem / expirado";
       const userBit = s.username ? "@" + escapeHtml(s.username) + " · " : "";
+      const neu = isNewSeller(s);
       return `
-        <div class="seller-item">
+        <div class="seller-item${neu ? " is-new" : ""}">
           <div class="info">
-            <div class="name">${escapeHtml(s.name)}</div>
+            <div class="name">${escapeHtml(s.name)}${
+              neu ? ' <span class="status-pill ok">Novo</span>' : ""
+            }</div>
             <div class="meta">
               ${userBit}${escapeHtml(s.neighborhood || "")} · ${typeof formatStockQty === "function" ? formatStockQty(s) : (s.buckets ?? 0) + (s.unit === "kg" ? " kg" : " baldes")} · ${s.price || "—"} Kz
               <span class="status-pill ${statusClass}">${statusText}</span>
@@ -266,6 +339,7 @@ function renderList() {
       `;
     })
     .join("");
+  updateNewSellerIndicators();
 }
 
 // ---------- Modal ----------

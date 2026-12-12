@@ -49,6 +49,7 @@
         <button type="button" class="sidebar-link active" data-section="sellers" onclick="showSection('sellers')">
           <span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M21 16.5c0 .83-.67 1.5-1.5 1.5h-15c-.83 0-1.5-.67-1.5-1.5v-9c0-.83.67-1.5 1.5-1.5H7l2-2h6l2 2h2.5c.83 0 1.5.67 1.5 1.5v9zM12 18a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm0-2a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/></svg></span>
           <span class="sidebar-label">Vendedores</span>
+          <span class="sidebar-badge hidden" id="badge-new-sellers" aria-label="Novos registos"></span>
         </button>
         <button type="button" class="sidebar-link" data-section="moderation" onclick="showSection('moderation'); loadAccounts()">
           <span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z"/></svg></span>
@@ -98,6 +99,7 @@
           <p class="text-sm text-muted mb-2">
             Contas reais no servidor. <strong>Guardar</strong> cria ou actualiza a conta e publica no mapa de imediato (não é só rascunho local).
           </p>
+          <div id="new-sellers-banner" class="new-sellers-banner hidden" role="status"></div>
           <div id="seller-list" class="seller-list"></div>
         </div>
       </section>
