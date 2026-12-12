@@ -536,6 +536,11 @@ function setupAuthTabs() {
 
   document.getElementById("tab-login")?.addEventListener("click", () => switchTab("login"));
   document.getElementById("tab-register")?.addEventListener("click", () => switchTab("register"));
+  document.getElementById("link-forgot-password")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    showForgotPanel();
+  });
+  document.getElementById("btn-forgot-back")?.addEventListener("click", () => switchTab("login"));
 }
 
 function switchTab(tab) {
@@ -543,12 +548,63 @@ function switchTab(tab) {
   document.getElementById("tab-register")?.classList.toggle("active", tab === "register");
   document.getElementById("form-login")?.classList.toggle("hidden", tab !== "login");
   document.getElementById("form-register")?.classList.toggle("hidden", tab !== "register");
+  document.getElementById("form-forgot")?.classList.add("hidden");
   const auth = document.getElementById("screen-auth");
   if (auth) {
     auth.classList.toggle("auth-mode-login", tab === "login");
     auth.classList.toggle("auth-mode-register", tab === "register");
   }
   if (tab === "register") setTimeout(initRegMap, 50);
+}
+
+/** Admin-assisted reset: help panel + optional WhatsApp CTA (no public reset tokens). */
+async function showForgotPanel() {
+  document.getElementById("form-login")?.classList.add("hidden");
+  document.getElementById("form-register")?.classList.add("hidden");
+  document.getElementById("form-forgot")?.classList.remove("hidden");
+  document.getElementById("tab-login")?.classList.remove("active");
+  document.getElementById("tab-register")?.classList.remove("active");
+  const auth = document.getElementById("screen-auth");
+  if (auth) {
+    auth.classList.add("auth-mode-login");
+    auth.classList.remove("auth-mode-register");
+  }
+
+  const user = (document.getElementById("login-user")?.value || "").trim();
+  const hint = document.getElementById("forgot-hint-user");
+  if (hint) {
+    hint.textContent = user
+      ? "Utilizador indicado: " + user
+      : "Indique o seu nome de utilizador na mensagem ao admin.";
+  }
+
+  const btnWa = document.getElementById("btn-forgot-whatsapp");
+  const noWa = document.getElementById("forgot-no-wa");
+  let adminWa = "";
+  try {
+    const res = await fetch(API_BASE + "/catalog?t=" + Date.now(), { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      adminWa = String((data.texts && data.texts.adminWhatsApp) || "").replace(/\D/g, "");
+    }
+  } catch (_) {}
+  // Placeholder / empty → hide WhatsApp button
+  const isPlaceholder = !adminWa || /^2449?0{6,}$/.test(adminWa) || adminWa.length < 10;
+  if (btnWa && !isPlaceholder) {
+    const msg =
+      "Olá, esqueci a palavra-passe da área de vendedor Tem Gelo?" +
+      (user ? " O meu utilizador é: " + user + "." : " (indico o meu nome de utilizador em seguida.)") +
+      " Pode enviar uma palavra-passe temporária?";
+    btnWa.href = "https://wa.me/" + adminWa + "?text=" + encodeURIComponent(msg);
+    btnWa.classList.remove("hidden");
+    if (noWa) noWa.classList.add("hidden");
+  } else {
+    if (btnWa) {
+      btnWa.classList.add("hidden");
+      btnWa.removeAttribute("href");
+    }
+    if (noWa) noWa.classList.remove("hidden");
+  }
 }
 
 function showAuth() {

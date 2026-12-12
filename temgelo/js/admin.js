@@ -64,6 +64,13 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("admin-password")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") tryLogin();
   });
+  document.getElementById("btn-gerar-password")?.addEventListener("click", () => {
+    const el = document.getElementById("f-seller-password");
+    if (!el) return;
+    el.value = generateTempPassword();
+    el.focus();
+    el.select();
+  });
 });
 
 function tryLogin() {
@@ -284,6 +291,13 @@ function openSellerModal(id = null) {
       passEl.value = "";
       passEl.placeholder = "deixe vazio para não alterar";
     }
+    const passLabel = document.getElementById("f-seller-password-label");
+    if (passLabel) passLabel.textContent = "Nova palavra-passe (deixar vazio = não alterar)";
+    const passHint = document.getElementById("f-seller-password-hint");
+    if (passHint) {
+      passHint.textContent =
+        "Reset temporário: mín. 6. Sessões do vendedor são invalidadas ao alterar.";
+    }
     document.getElementById("f-lat").value = s.lat ?? "";
     document.getElementById("f-lng").value = s.lng ?? "";
     document.getElementById("f-neighborhood").value = s.neighborhood || "";
@@ -314,6 +328,12 @@ function openSellerModal(id = null) {
       passEl.value = "";
       passEl.placeholder = "auto se vazia";
     }
+    const passLabel = document.getElementById("f-seller-password-label");
+    if (passLabel) passLabel.textContent = "Palavra-passe";
+    const passHint = document.getElementById("f-seller-password-hint");
+    if (passHint) {
+      passHint.textContent = "Mín. 6. Vazia ao criar = gerada (mostrada uma vez).";
+    }
     document.getElementById("f-lat").value = "";
     document.getElementById("f-lng").value = "";
     document.getElementById("f-neighborhood").value = "";
@@ -333,6 +353,18 @@ function openSellerModal(id = null) {
   }
 
   modal.classList.remove("hidden");
+}
+
+/** Random temporary password for admin reset / create (10 chars). */
+function generateTempPassword() {
+  const bytes = new Uint8Array(5);
+  crypto.getRandomValues(bytes);
+  return (
+    "Tg" +
+    Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+  );
 }
 
 function closeSellerModal() {
@@ -398,7 +430,15 @@ async function saveSeller() {
       if (!res.ok) {
         throw new Error((payload && payload.error) || text || "HTTP " + res.status);
       }
-      alert("Vendedor actualizado e publicado no mapa.");
+      if (data.sellerPassword && data.sellerPassword.length >= 6) {
+        alert(
+          "Vendedor actualizado e publicado no mapa.\n\nNova palavra-passe (mostre uma vez ao vendedor):\n" +
+            data.sellerPassword +
+            "\n\nSessões anteriores foram invalidadas."
+        );
+      } else {
+        alert("Vendedor actualizado e publicado no mapa.");
+      }
     } else {
       const res = await fetch(API_BASE + "/admin/sellers", {
         method: "POST",

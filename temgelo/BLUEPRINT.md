@@ -74,8 +74,9 @@ This keeps free-tier row-reads extremely low even with many concurrent map viewe
 - Login with **username or email** + password (not WhatsApp)
 - WhatsApp / phone = contact fields on the public map only
 - Password: PBKDF2-SHA256 (100k iterations) in the Worker
-- Session: Bearer token in KV (30 days); **Manter sessão iniciada** defaults on (`localStorage`), off uses `sessionStorage`
+- Session: Bearer token in D1 `sessions` (30 days); **Manter sessão iniciada** defaults on (`localStorage`), off uses `sessionStorage`
 - Show/hide password toggles on admin + seller forms
+- **Forgot password (sellers):** admin-assisted only. Login → «Esqueci a palavra-passe» shows help + WhatsApp CTA (`texts.adminWhatsApp` from catalog). No public reset tokens or email flow. Admin sets a temporary password on **Vendedores → Editar** (leave blank = no change; optional **Gerar**). On password change (admin PATCH or seller `newPassword`), **all sessions for that seller are deleted**.
 
 ### Seller fields
 | Field | Notes |

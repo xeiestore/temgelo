@@ -100,12 +100,32 @@
             <span>Manter sessão iniciada</span>
           </label>
           <button class="btn btn-primary btn-block" type="button" id="btn-login">Entrar</button>
+          <p class="text-sm text-center" style="margin-top:10px">
+            <a href="#" id="link-forgot-password" class="text-muted">Esqueci a palavra-passe</a>
+          </p>
           <button class="btn btn-ghost btn-block install-app-btn" type="button" id="btn-install-app">
             Instalar app
           </button>
           <p class="text-sm text-muted text-center install-app-hint" id="install-app-hint" style="margin-top:8px">
             Adicione Tem Gelo? ao ecrã principal para abrir mais depressa.
           </p>
+        </div>
+
+        <!-- Forgot password (admin-assisted) -->
+        <div id="form-forgot" class="hidden">
+          <h2 class="auth-login-heading">Esqueci a palavra-passe</h2>
+          <p class="text-sm text-muted mb-2">
+            Contacte o administrador com o seu <strong>nome de utilizador</strong>.
+            Será enviada uma palavra-passe temporária para voltar a entrar.
+          </p>
+          <p class="text-sm text-muted mb-2" id="forgot-hint-user"></p>
+          <a class="btn btn-primary btn-block hidden" id="btn-forgot-whatsapp" href="#" target="_blank" rel="noopener">
+            Contactar admin no WhatsApp
+          </a>
+          <p class="text-sm text-muted mb-2" id="forgot-no-wa">
+            Número de admin indisponível. Contacte o suporte por outro meio e indique o seu nome de utilizador.
+          </p>
+          <button class="btn btn-ghost btn-block" type="button" id="btn-forgot-back">Voltar ao login</button>
         </div>
 
         <!-- Register -->

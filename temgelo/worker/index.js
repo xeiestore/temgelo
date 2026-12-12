@@ -296,6 +296,14 @@ async function deleteSession(env, token) {
     .run();
 }
 
+/** Invalidate all sessions for a seller (e.g. after password reset). */
+async function deleteSessionsForSeller(env, sellerId) {
+  if (!sellerId) return;
+  await env.DB.prepare("DELETE FROM sessions WHERE seller_id = ?")
+    .bind(sellerId)
+    .run();
+}
+
 async function getSession(env, request) {
   const auth = request.headers.get("Authorization") || "";
   const m = auth.match(/^Bearer\s+(.+)$/i);
@@ -847,14 +855,24 @@ export default {
             s.email = "";
           }
         }
+        let passwordChanged = false;
         if (body.newPassword && String(body.newPassword).length >= 6) {
           const { hash, salt } = await hashPassword(String(body.newPassword));
           s.passwordHash = hash;
           s.passwordSalt = salt;
+          passwordChanged = true;
         }
 
         s.updatedAt = new Date().toISOString();
         await saveSeller(env, s);
+
+        if (passwordChanged) {
+          try {
+            await deleteSessionsForSeller(env, s.id);
+          } catch (e) {
+            console.error("session wipe after password change failed", e);
+          }
+        }
 
         if (s.status !== "banned") {
           try {
@@ -1098,10 +1116,12 @@ export default {
         const newPass = String(
           body.sellerPassword || body.accountPassword || ""
         ).trim();
+        let passwordChanged = false;
         if (newPass.length >= 6) {
           const { hash, salt } = await hashPassword(newPass);
           s.passwordHash = hash;
           s.passwordSalt = salt;
+          passwordChanged = true;
         }
 
         if (body.status === "banned" || body.status === "approved") {
@@ -1112,6 +1132,14 @@ export default {
         s.updatedAt = new Date().toISOString();
         await saveSeller(env, s);
 
+        if (passwordChanged) {
+          try {
+            await deleteSessionsForSeller(env, s.id);
+          } catch (e) {
+            console.error("session wipe after admin password reset failed", e);
+          }
+        }
+
         try {
           await rebuildPublicCatalog(env);
         } catch (e) {
@@ -1119,7 +1147,7 @@ export default {
         }
 
         const { passwordHash, passwordSalt, ...safe } = s;
-        return respond({ ok: true, seller: safe });
+        return respond({ ok: true, seller: safe, passwordReset: passwordChanged });
       }
 
       // ---- Moderate ----
