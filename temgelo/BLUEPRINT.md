@@ -170,8 +170,8 @@ Never commit the real password to a public repo.
 - After hide, the same bottom strip becomes the **partner ad** slot (`#ad-banner`).
 - Public form **`anunciar.html`** collects leads; stored in KV and listed under **Admin → Pedidos de anúncio**.
 - Map CTA «Quero anunciar» opens that form (not WhatsApp).
-- **Editable in Admin → Textos** (saved to KV `meta:texts` with **Guardar textos** / **Publicar**):
-  - `adTitle`, `adBody`, `adCta`, `adWaMessage`
+- **Editable in Admin → Textos** (saved to D1 `site_meta` via `/admin/republish` with **Guardar textos** / **Publicar** — body may include `texts` + `images`):
+  - `adTitle`, `adBody`, `adCta`, `adWaMessage`, `adminWhatsApp`
   - CTA opens WhatsApp using `adminWhatsApp` + `adWaMessage`
 - Leaflet **+/-** zoom controls sit **above** that bottom strip (raised via CSS).
 - Report via WhatsApp and in-app `/report`. Admin WhatsApp number editable in Admin → Textos.

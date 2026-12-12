@@ -1188,11 +1188,19 @@ export default {
       }
 
       // ---- Republish ----
+      // Admin UI (Guardar textos / Publicar) sends optional texts + images.
+      // Persist them first so rebuildPublicCatalog picks up the new values.
       if (request.method === "POST" && path.endsWith("/admin/republish")) {
         const body = await request.json().catch(() => ({}));
         const pw =
           (body && body.password) || url.searchParams.get("password") || "";
         if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        if (body && body.texts && typeof body.texts === "object") {
+          await saveSiteTexts(env, body.texts);
+        }
+        if (body && body.images && typeof body.images === "object") {
+          await saveSiteImages(env, body.images);
+        }
         const catalog = await rebuildPublicCatalog(env);
         return respond({
           ok: true,
