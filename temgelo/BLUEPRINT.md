@@ -76,7 +76,7 @@ This keeps free-tier row-reads extremely low even with many concurrent map viewe
 - Password: PBKDF2-SHA256 (100k iterations) in the Worker
 - Session: Bearer token in D1 `sessions` (30 days); **Manter sessão iniciada** defaults on (`localStorage`), off uses `sessionStorage`
 - Show/hide password toggles on admin + seller forms
-- **Forgot password (sellers):** admin-assisted only. Login → «Esqueci a palavra-passe» shows help + WhatsApp CTA (`texts.adminWhatsApp` from catalog). No public reset tokens or email flow. Admin sets a temporary password on **Vendedores → Editar** (leave blank = no change; optional **Gerar**). On password change (admin PATCH or seller `newPassword`), **all sessions for that seller are deleted**.
+- **Forgot password (sellers):** admin-assisted only. Login → «Esqueci a palavra-passe» → submit username + optional contact → `POST /auth/password-reset-request` stores a row in D1 `password_reset_requests` (always accepts; does not reveal if username exists). Admin → **Palavra-passe** lists requests; **🔑** opens **Editar vendedor** to set a temporary password (**Gerar**), then mark resolved. No public reset tokens, no WhatsApp for this flow. On password change (admin PATCH or seller `newPassword`), **all sessions for that seller are deleted**.
 
 ### Seller fields
 | Field | Notes |

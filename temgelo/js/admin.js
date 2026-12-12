@@ -203,7 +203,7 @@ function readTextsForm() {
 async function saveTexts() {
   texts = readTextsForm();
   localStorage.setItem("temgelo_texts", JSON.stringify(texts));
-  // Persist to KV immediately so texts survive Worker/Pages redeploys
+  // Persist to D1 immediately so texts survive Worker/Pages redeploys
   try {
     const res = await fetch(API_BASE + "/admin/republish", {
       method: "POST",
@@ -550,7 +550,7 @@ async function publishCatalog() {
   localStorage.setItem("temgelo_sellers", JSON.stringify(sellers));
   localStorage.setItem("temgelo_texts", JSON.stringify(texts));
 
-  // Preferred path: persist texts in KV + rebuild catalog from approved accounts.
+  // Preferred path: persist texts in D1 + rebuild catalog from approved accounts.
   // This is what survives Worker / Pages redeploys. Legacy /publish is only
   // used as fallback when the accounts index is still empty.
   try {
@@ -594,7 +594,7 @@ async function publishCatalog() {
 
     document.getElementById("catalog-status").textContent =
       "Publicado (" + count + " activos + textos) – " + new Date().toLocaleString("pt-AO");
-    alert("Publicado! Textos ficam no KV e sobrevivem a redeploys.");
+    alert("Publicado! Textos ficam no D1 e sobrevivem a redeploys.");
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     if (/failed to fetch|networkerror|load failed/i.test(msg)) {
@@ -669,7 +669,7 @@ async function loadAccounts() {
       })
       .join("");
   } catch (err) {
-    container.innerHTML = `<p class="text-muted text-sm">Erro: ${escapeHtml(err.message)}. Confirme o Worker e o KV.</p>`;
+    container.innerHTML = `<p class="text-muted text-sm">Erro: ${escapeHtml(err.message)}. Confirme o Worker e o D1.</p>`;
   }
 }
 
@@ -971,6 +971,98 @@ async function resolveAdRequest(id, action) {
     });
     if (!res.ok) throw new Error(await res.text());
     await loadAdRequests();
+  } catch (err) {
+    alert("Erro: " + err.message);
+  }
+}
+
+// ---------- Password reset requests ----------
+async function loadPasswordResets() {
+  const container = document.getElementById("password-resets-list");
+  if (!container) return;
+  container.innerHTML = `<p class="text-muted text-sm">A carregar…</p>`;
+  try {
+    const res = await fetch(
+      API_BASE +
+        "/admin/password-reset-requests?password=" +
+        encodeURIComponent(ADMIN_PASSWORD),
+      { cache: "no-store" }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    const list = data.requests || [];
+    if (!list.length) {
+      container.innerHTML = `<p class="text-muted text-sm">Nenhum pedido de palavra-passe ainda.</p>`;
+      return;
+    }
+    container.innerHTML = list
+      .map((r) => {
+        const st = r.status || "open";
+        const when = r.createdAt
+          ? new Date(r.createdAt).toLocaleString("pt-AO")
+          : "";
+        const nameBit = r.sellerName
+          ? escapeHtml(r.sellerName)
+          : r.sellerId
+            ? escapeHtml(r.sellerId)
+            : "Conta não encontrada";
+        const contact = (r.contact || "").trim();
+        const contactDigits = contact.replace(/\D/g, "");
+        const contactHtml = contact
+          ? contactDigits.length >= 9
+            ? `<a href="https://wa.me/${contactDigits}" target="_blank" rel="noopener" style="color:#93c5fd">${escapeHtml(
+                contact
+              )}</a>`
+            : escapeHtml(contact)
+          : "—";
+        const canEdit = !!r.sellerId;
+        return `
+        <div class="seller-item" style="align-items:flex-start">
+          <div class="info" style="flex:1">
+            <div class="name">@${escapeHtml(r.username || "—")}</div>
+            <div class="meta">${when} · <span class="status-pill ${
+              st === "open" ? "pending" : "approved"
+            }">${st === "open" ? "Aberto" : "Resolvido"}</span></div>
+            <div class="text-sm" style="margin-top:6px">
+              <strong>Vendedor:</strong> ${nameBit}<br/>
+              <strong>Contacto:</strong> ${contactHtml}
+            </div>
+          </div>
+          <div class="actions">
+            ${
+              canEdit
+                ? `<button type="button" title="Definir palavra-passe" onclick="editSeller('${r.sellerId}')" aria-label="Editar">🔑</button>`
+                : ""
+            }
+            ${
+              st === "open"
+                ? `<button type="button" title="Marcar resolvido" onclick="resolvePasswordReset('${r.id}','resolved')">✓</button>`
+                : `<button type="button" title="Reabrir" onclick="resolvePasswordReset('${r.id}','open')">↺</button>`
+            }
+            <button type="button" title="Apagar" onclick="resolvePasswordReset('${r.id}','delete')">🗑</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+  } catch (err) {
+    container.innerHTML = `<p class="text-muted text-sm">Erro: ${escapeHtml(
+      err && err.message ? err.message : String(err)
+    )}</p>`;
+  }
+}
+
+async function resolvePasswordReset(id, action) {
+  try {
+    const body = { password: ADMIN_PASSWORD, id };
+    if (action === "delete") body.action = "delete";
+    else body.status = action;
+    const res = await fetch(API_BASE + "/admin/password-reset-requests/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(await res.text());
+    await loadPasswordResets();
   } catch (err) {
     alert("Erro: " + err.message);
   }

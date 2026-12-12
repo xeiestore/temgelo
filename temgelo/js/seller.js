@@ -541,6 +541,7 @@ function setupAuthTabs() {
     showForgotPanel();
   });
   document.getElementById("btn-forgot-back")?.addEventListener("click", () => switchTab("login"));
+  document.getElementById("btn-forgot-submit")?.addEventListener("click", submitForgotRequest);
 }
 
 function switchTab(tab) {
@@ -557,8 +558,8 @@ function switchTab(tab) {
   if (tab === "register") setTimeout(initRegMap, 50);
 }
 
-/** Admin-assisted reset: help panel + optional WhatsApp CTA (no public reset tokens). */
-async function showForgotPanel() {
+/** Admin-assisted reset: seller submits request → appears in admin panel (no public tokens / WhatsApp). */
+function showForgotPanel() {
   document.getElementById("form-login")?.classList.add("hidden");
   document.getElementById("form-register")?.classList.add("hidden");
   document.getElementById("form-forgot")?.classList.remove("hidden");
@@ -570,40 +571,60 @@ async function showForgotPanel() {
     auth.classList.remove("auth-mode-register");
   }
 
-  const user = (document.getElementById("login-user")?.value || "").trim();
-  const hint = document.getElementById("forgot-hint-user");
-  if (hint) {
-    hint.textContent = user
-      ? "Utilizador indicado: " + user
-      : "Indique o seu nome de utilizador na mensagem ao admin.";
+  const fromLogin = (document.getElementById("login-user")?.value || "").trim();
+  const userEl = document.getElementById("forgot-username");
+  if (userEl && !userEl.value) userEl.value = fromLogin;
+  const status = document.getElementById("forgot-status");
+  if (status) {
+    status.textContent = "";
+    status.classList.add("hidden");
   }
+}
 
-  const btnWa = document.getElementById("btn-forgot-whatsapp");
-  const noWa = document.getElementById("forgot-no-wa");
-  let adminWa = "";
+async function submitForgotRequest() {
+  const username = (document.getElementById("forgot-username")?.value || "").trim();
+  const contact = (document.getElementById("forgot-contact")?.value || "").trim();
+  const status = document.getElementById("forgot-status");
+  const btn = document.getElementById("btn-forgot-submit");
+  if (!username) {
+    if (status) {
+      status.textContent = "Indique o nome de utilizador.";
+      status.classList.remove("hidden");
+    }
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "A enviar…";
+  }
+  if (status) {
+    status.textContent = "";
+    status.classList.add("hidden");
+  }
   try {
-    const res = await fetch(API_BASE + "/catalog?t=" + Date.now(), { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      adminWa = String((data.texts && data.texts.adminWhatsApp) || "").replace(/\D/g, "");
+    const data = await api("/auth/password-reset-request", {
+      method: "POST",
+      body: JSON.stringify({ username, contact })
+    });
+    if (status) {
+      status.textContent =
+        (data && data.message) ||
+        "Pedido enviado. O administrador irá definir uma palavra-passe temporária. Volte a tentar entrar mais tarde.";
+      status.classList.remove("hidden");
     }
-  } catch (_) {}
-  // Placeholder / empty → hide WhatsApp button
-  const isPlaceholder = !adminWa || /^2449?0{6,}$/.test(adminWa) || adminWa.length < 10;
-  if (btnWa && !isPlaceholder) {
-    const msg =
-      "Olá, esqueci a palavra-passe da área de vendedor Tem Gelo?" +
-      (user ? " O meu utilizador é: " + user + "." : " (indico o meu nome de utilizador em seguida.)") +
-      " Pode enviar uma palavra-passe temporária?";
-    btnWa.href = "https://wa.me/" + adminWa + "?text=" + encodeURIComponent(msg);
-    btnWa.classList.remove("hidden");
-    if (noWa) noWa.classList.add("hidden");
-  } else {
-    if (btnWa) {
-      btnWa.classList.add("hidden");
-      btnWa.removeAttribute("href");
+    const contactEl = document.getElementById("forgot-contact");
+    if (contactEl) contactEl.value = "";
+  } catch (err) {
+    if (status) {
+      status.textContent =
+        "Não foi possível enviar: " + (err && err.message ? err.message : String(err));
+      status.classList.remove("hidden");
     }
-    if (noWa) noWa.classList.remove("hidden");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Enviar pedido";
+    }
   }
 }
 

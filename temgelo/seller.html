@@ -111,20 +111,24 @@
           </p>
         </div>
 
-        <!-- Forgot password (admin-assisted) -->
+        <!-- Forgot password (admin-assisted via admin panel) -->
         <div id="form-forgot" class="hidden">
           <h2 class="auth-login-heading">Esqueci a palavra-passe</h2>
           <p class="text-sm text-muted mb-2">
-            Contacte o administrador com o seu <strong>nome de utilizador</strong>.
-            Será enviada uma palavra-passe temporária para voltar a entrar.
+            Envie um pedido ao administrador. Ele definirá uma palavra-passe temporária na área de admin.
           </p>
-          <p class="text-sm text-muted mb-2" id="forgot-hint-user"></p>
-          <a class="btn btn-primary btn-block hidden" id="btn-forgot-whatsapp" href="#" target="_blank" rel="noopener">
-            Contactar admin no WhatsApp
-          </a>
-          <p class="text-sm text-muted mb-2" id="forgot-no-wa">
-            Número de admin indisponível. Contacte o suporte por outro meio e indique o seu nome de utilizador.
-          </p>
+          <div class="form-group">
+            <label>Nome de utilizador</label>
+            <input type="text" id="forgot-username" placeholder="o seu utilizador" autocomplete="username"
+              inputmode="text" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div class="form-group">
+            <label>Telefone ou WhatsApp (opcional)</label>
+            <input type="tel" id="forgot-contact" placeholder="2449xxxxxxxx" />
+            <p class="text-sm text-muted mb-1">Para o admin o contactar com a nova palavra-passe.</p>
+          </div>
+          <p class="text-sm text-muted mb-2 hidden" id="forgot-status" role="status"></p>
+          <button class="btn btn-primary btn-block" type="button" id="btn-forgot-submit">Enviar pedido</button>
           <button class="btn btn-ghost btn-block" type="button" id="btn-forgot-back">Voltar ao login</button>
         </div>
 

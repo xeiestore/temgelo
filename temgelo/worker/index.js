@@ -1,17 +1,18 @@
 /**
  * Cloudflare Worker – Tem Gelo?
  *
- * Pure D1 storage (sellers, sessions, reports, site_meta, catalog_cache).
+ * Pure D1 storage (sellers, sessions, reports, password_reset_requests, site_meta, catalog_cache).
  *
  * Routes (unchanged contract):
  *   POST /publish
- *   POST /auth/register | /auth/login | /auth/logout
+ *   POST /auth/register | /auth/login | /auth/logout | /auth/password-reset-request
  *   GET|PATCH|DELETE /seller/me   (+ POST /seller/delete)
  *   GET|POST|PATCH /admin/sellers
  *   POST /admin/moderate | /admin/republish
  *   POST /admin/upload-image
  *   POST /admin/texts  (legacy publish texts)
  *   POST /report | GET /admin/reports | POST /admin/reports/resolve
+ *   GET /admin/password-reset-requests | POST /admin/password-reset-requests/resolve
  *   POST /ad-request | GET /admin/ad-requests | …
  *   GET  /catalog          ← single-row D1 catalog_cache (strategy A)
  *
@@ -443,6 +444,65 @@ async function deleteReport(env, id) {
   await env.DB.prepare("DELETE FROM reports WHERE id = ?").bind(id).run();
 }
 
+/* password_reset_requests */
+
+async function savePasswordResetRequest(env, req) {
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO password_reset_requests
+      (id, username, seller_id, contact, status, created_at, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      req.id,
+      req.username,
+      req.sellerId || null,
+      req.contact || null,
+      req.status || "open",
+      req.createdAt,
+      req.resolvedAt || null
+    )
+    .run();
+}
+
+async function listPasswordResetRequests(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM password_reset_requests ORDER BY created_at DESC LIMIT 200"
+  ).all();
+  return (results || []).map((r) => ({
+    id: r.id,
+    username: r.username,
+    sellerId: r.seller_id,
+    contact: r.contact,
+    status: r.status,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at
+  }));
+}
+
+async function loadPasswordResetRequest(env, id) {
+  const r = await env.DB.prepare(
+    "SELECT * FROM password_reset_requests WHERE id = ?"
+  )
+    .bind(id)
+    .first();
+  if (!r) return null;
+  return {
+    id: r.id,
+    username: r.username,
+    sellerId: r.seller_id,
+    contact: r.contact,
+    status: r.status,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at
+  };
+}
+
+async function deletePasswordResetRequest(env, id) {
+  await env.DB.prepare("DELETE FROM password_reset_requests WHERE id = ?")
+    .bind(id)
+    .run();
+}
+
 async function saveAdRequest(env, req) {
   await env.DB.prepare(
     `INSERT OR REPLACE INTO ad_requests (id, payload, status, created_at, updated_at)
@@ -785,6 +845,40 @@ export default {
         const session = await getSession(env, request);
         if (session) await deleteSession(env, session.token);
         return respond({ ok: true });
+      }
+
+      // ---- Password reset request (public; admin processes in panel) ----
+      if (
+        request.method === "POST" &&
+        path.endsWith("/auth/password-reset-request")
+      ) {
+        const body = await request.json().catch(() => ({}));
+        const username = normalizeUsername(body.username || "");
+        if (!username || username.length < 3) {
+          return jsonError("Indique um nome de utilizador válido.", 400);
+        }
+        const contact = String(body.contact || "").trim().slice(0, 40);
+        // Always accept (do not reveal whether the account exists)
+        let sellerId = null;
+        try {
+          const id = await findSellerIdByLogin(env, username);
+          if (id) sellerId = id;
+        } catch (_) {}
+        const req = {
+          id: randomId("pr"),
+          username,
+          sellerId,
+          contact: contact || "",
+          status: "open",
+          createdAt: new Date().toISOString(),
+          resolvedAt: null
+        };
+        await savePasswordResetRequest(env, req);
+        return respond({
+          ok: true,
+          message:
+            "Pedido enviado. O administrador irá definir uma palavra-passe temporária. Volte a tentar entrar mais tarde."
+        });
       }
 
       // ---- Seller me ----
@@ -1392,6 +1486,51 @@ export default {
         report.resolvedAt = new Date().toISOString();
         await saveReport(env, report);
         return respond({ ok: true, status: report.status });
+      }
+
+      // ---- Password reset requests (admin) ----
+      if (
+        request.method === "GET" &&
+        path.endsWith("/admin/password-reset-requests")
+      ) {
+        const pw = url.searchParams.get("password") || "";
+        if (pw !== env.ADMIN_PASSWORD) return respond("Unauthorized", 401);
+        const requests = await listPasswordResetRequests(env);
+        // Enrich with seller name when matched
+        const enriched = [];
+        for (const r of requests) {
+          let sellerName = "";
+          if (r.sellerId) {
+            try {
+              const s = await loadSeller(env, r.sellerId);
+              if (s) sellerName = s.name || "";
+            } catch (_) {}
+          }
+          enriched.push({ ...r, sellerName });
+        }
+        return respond({ requests: enriched });
+      }
+
+      if (
+        request.method === "POST" &&
+        path.endsWith("/admin/password-reset-requests/resolve")
+      ) {
+        const body = await request.json();
+        if (body.password !== env.ADMIN_PASSWORD)
+          return respond("Unauthorized", 401);
+        const id = body.id;
+        if (!id) return jsonError("id obrigatório.", 400);
+        if (body.action === "delete" || body.delete) {
+          await deletePasswordResetRequest(env, id);
+          return respond({ ok: true, status: "deleted" });
+        }
+        const item = await loadPasswordResetRequest(env, id);
+        if (!item) return jsonError("Pedido não encontrado.", 404);
+        item.status = body.status === "open" ? "open" : "resolved";
+        item.resolvedAt =
+          item.status === "resolved" ? new Date().toISOString() : null;
+        await savePasswordResetRequest(env, item);
+        return respond({ ok: true, status: item.status });
       }
 
       // ---- Public catalog (1-row D1 read) ----
