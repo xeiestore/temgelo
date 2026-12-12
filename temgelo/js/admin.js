@@ -1026,6 +1026,13 @@ async function loadPasswordResets() {
             <div class="text-sm" style="margin-top:6px">
               <strong>Vendedor:</strong> ${nameBit}<br/>
               <strong>Contacto:</strong> ${contactHtml}
+              ${
+                r.message
+                  ? `<div style="margin-top:6px;white-space:pre-wrap"><strong>Mensagem:</strong> ${escapeHtml(
+                      r.message
+                    )}</div>`
+                  : ""
+              }
             </div>
           </div>
           <div class="actions">

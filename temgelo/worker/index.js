@@ -449,14 +449,15 @@ async function deleteReport(env, id) {
 async function savePasswordResetRequest(env, req) {
   await env.DB.prepare(
     `INSERT OR REPLACE INTO password_reset_requests
-      (id, username, seller_id, contact, status, created_at, resolved_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+      (id, username, seller_id, contact, message, status, created_at, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       req.id,
       req.username,
       req.sellerId || null,
       req.contact || null,
+      req.message || null,
       req.status || "open",
       req.createdAt,
       req.resolvedAt || null
@@ -473,6 +474,7 @@ async function listPasswordResetRequests(env) {
     username: r.username,
     sellerId: r.seller_id,
     contact: r.contact,
+    message: r.message || "",
     status: r.status,
     createdAt: r.created_at,
     resolvedAt: r.resolved_at
@@ -491,6 +493,7 @@ async function loadPasswordResetRequest(env, id) {
     username: r.username,
     sellerId: r.seller_id,
     contact: r.contact,
+    message: r.message || "",
     status: r.status,
     createdAt: r.created_at,
     resolvedAt: r.resolved_at
@@ -858,6 +861,7 @@ export default {
           return jsonError("Indique um nome de utilizador válido.", 400);
         }
         const contact = String(body.contact || "").trim().slice(0, 40);
+        const message = String(body.message || "").trim().slice(0, 500);
         // Always accept (do not reveal whether the account exists)
         let sellerId = null;
         try {
@@ -869,6 +873,7 @@ export default {
           username,
           sellerId,
           contact: contact || "",
+          message: message || "",
           status: "open",
           createdAt: new Date().toISOString(),
           resolvedAt: null

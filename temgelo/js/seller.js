@@ -584,6 +584,7 @@ function showForgotPanel() {
 async function submitForgotRequest() {
   const username = (document.getElementById("forgot-username")?.value || "").trim();
   const contact = (document.getElementById("forgot-contact")?.value || "").trim();
+  const note = (document.getElementById("forgot-message")?.value || "").trim();
   const status = document.getElementById("forgot-status");
   const btn = document.getElementById("btn-forgot-submit");
   if (!username) {
@@ -604,7 +605,7 @@ async function submitForgotRequest() {
   try {
     const data = await api("/auth/password-reset-request", {
       method: "POST",
-      body: JSON.stringify({ username, contact })
+      body: JSON.stringify({ username, contact, message: note })
     });
     if (status) {
       status.textContent =
@@ -614,6 +615,8 @@ async function submitForgotRequest() {
     }
     const contactEl = document.getElementById("forgot-contact");
     if (contactEl) contactEl.value = "";
+    const msgEl = document.getElementById("forgot-message");
+    if (msgEl) msgEl.value = "";
   } catch (err) {
     if (status) {
       status.textContent =
